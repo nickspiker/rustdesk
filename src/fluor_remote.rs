@@ -210,6 +210,11 @@ impl InvokeUiSession for FluorHandler {
         log::info!("fluor msgbox [{msgtype}] {title}: {text} (retry: {retry})");
         // An error is the session telling us the link is gone. The picture goes grey and, when the core judged it worth retrying, the viewer reconnects (`check_link`) — a frozen last frame with nothing said was all a drop used to leave.
         if msgtype.contains("error") {
+            // The host spoke within the last few seconds, so this is not about the live link: it is a connection we already replaced, reporting its own death late (a superseded io_loop times out thirty seconds after the reconnect that left it behind). Taking it at its word would grey a working session and tear it down for another reconnect.
+            if self.shared.heard.lock().unwrap().is_some_and(|t| t.elapsed() < STALL) {
+                log::info!("fluor: ignoring an error from a superseded connection — the host is live");
+                return;
+            }
             *self.shared.lost.lock().unwrap() = Some(Lost { reason: text.to_owned(), retry });
             self.shared.wake(Wake::Tick);
         }
@@ -409,6 +414,8 @@ const fn argb(r: u8, g: u8, b: u8, a: u8) -> u32 {
 const HUD_GREEN: u32 = argb(0x30, 0xFF, 0x50, 0xFF);
 const HUD_AMBER: u32 = argb(0xFF, 0xC0, 0x20, 0xFF);
 const HUD_SHADOW: u32 = argb(0x00, 0x00, 0x00, 0xFF);
+/// The connection strip while the link is down — the red the fleet tile shows for offline, so the strip stops naming a path that is no longer carrying anything.
+const LINK_DOWN: u32 = argb(0xC0, 0x39, 0x2B, 0xFF);
 
 /// How the session reaches the host — drawn as a strip along the top edge so the path is
 /// visible at a glance, because the difference between them is milliseconds versus a WAN
@@ -544,9 +551,10 @@ impl FluorViewer {
             self.link_note.clear();
             return changed;
         }
-        // Worth reconnecting: the core said the error is retryable, or the host has been silent long past a blip with no error at all (the core's own timeout is thirty seconds away).
+        // Worth reconnecting: the core said the error is retryable; or this session has reached the host before, which proves we are welcome there, so any drop short of the host closing us on purpose is a link to rebuild (the core's verdict refuses anything mentioning a handshake, and a host still starting up after a reboot answers exactly that — field 2026-11-29: one such failure ended every retry and left a grey screen while the host was back); or the host has been silent long past a blip with no error at all (the core's own timeout is thirty seconds away).
+        let reached_before = heard.is_some();
         let retry = match &lost {
-            Some((_, retry)) => *retry,
+            Some((reason, core_retry)) => *core_retry || (reached_before && !reason.to_lowercase().contains("manually")),
             None => quiet.is_some_and(|q| q >= RECONNECT_QUIET),
         };
         if retry {
@@ -1070,7 +1078,7 @@ impl FluorApp for FluorViewer {
         // Connection strip along the very top, drawn OVER the video: a few pixels of colour
         // naming the path we got (amber relay / green WAN / cyan LAN / blue direct).
         {
-            let colour = self.shared.transport.lock().unwrap().colour();
+            let colour = if self.grey { LINK_DOWN } else { self.shared.transport.lock().unwrap().colour() };
             let rows = STRIP_PX.min(bh);
             for px in target.iter_mut().take(rows * bw) {
                 *px = colour;
