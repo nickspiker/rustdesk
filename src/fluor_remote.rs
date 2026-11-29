@@ -29,10 +29,24 @@ use scrap::ImageFormat;
 use crate::ui_session_interface::{io_loop, InvokeUiSession, Session};
 
 /// Cross-thread wake payload: the io_loop thread nudges the fluor UI thread.
-/// (Real connection-drop teardown is a Phase-4 item; today the user closes the window.)
 #[derive(Clone, Copy)]
 pub enum Wake {
     Frame,
+    /// The link clock: a few times a second, so a host that has gone quiet is noticed even though nothing arrives to say so.
+    Tick,
+}
+
+/// How long the host may be silent before the picture goes grey. It sends a latency probe every second (`TEST_DELAY_TIMEOUT` on the host), so four missed beats is a link in trouble, not a still desktop.
+const STALL: Duration = Duration::from_secs(1 << 2);
+/// How long the host may be silent before we stop waiting and reconnect. The core's own dead-connection check waits thirty seconds; sixteen missed beats is dead enough.
+const RECONNECT_QUIET: Duration = Duration::from_secs(1 << 4);
+/// The longest wait between reconnect attempts: 1, 2, 4 … seconds, then this.
+const RECONNECT_MAX_SHIFT: u32 = 5;
+
+/// The connection error the core last reported, and whether it judged it worth retrying (`check_if_retry`: a timeout or a reset is; a refusal or "not allowed" is not).
+struct Lost {
+    reason: String,
+    retry: bool,
 }
 
 /// A decoded frame already converted to fluor's α+darkness packing, plus its dimensions.
@@ -113,9 +127,19 @@ struct Shared {
     /// How many displays the host has — for wrap-around host-monitor switching (Ctrl+Alt+←/→).
     /// Filled from PeerInfo/set_displays; 0 until connected (switch is a no-op until then).
     display_count: Mutex<usize>,
+    /// When anything last arrived from the host — a frame, the cursor, its once-a-second latency probe. `None` before first contact.
+    heard: Mutex<Option<Instant>>,
+    /// The connection error the core last reported; cleared by the next thing heard from the host.
+    lost: Mutex<Option<Lost>>,
 }
 
 impl Shared {
+    /// Something arrived from the host: the link is alive, whatever was said about it before.
+    fn heard_now(&self) {
+        *self.heard.lock().unwrap() = Some(Instant::now());
+        *self.lost.lock().unwrap() = None;
+    }
+
     fn wake(&self, w: Wake) {
         if let Some(p) = self.proxy.lock().unwrap().as_ref() {
             // A failed send means the event loop is gone — the window is closing and nothing is left
@@ -164,11 +188,13 @@ impl InvokeUiSession for FluorHandler {
         f.h = h;
         f.gen = f.gen.wrapping_add(1);
         drop(f);
+        self.shared.heard_now();
         self.shared.wake(Wake::Frame);
     }
 
     fn set_cursor_position(&self, cp: CursorPosition) {
         *self.shared.cursor.lock().unwrap() = (cp.x, cp.y);
+        self.shared.heard_now();
         self.shared.wake(Wake::Frame);
     }
 
@@ -176,11 +202,17 @@ impl InvokeUiSession for FluorHandler {
         // Despite the name, this fires on the FIRST FRAME to dismiss the "connecting…"
         // dialog — it means CONNECTED, not closed. Do NOT tear down the window here.
         log::info!("fluor: first frame — connected");
+        self.shared.heard_now();
         self.shared.wake(Wake::Frame);
     }
 
-    fn msgbox(&self, msgtype: &str, title: &str, text: &str, _link: &str, _retry: bool) {
-        log::info!("fluor msgbox [{msgtype}] {title}: {text}");
+    fn msgbox(&self, msgtype: &str, title: &str, text: &str, _link: &str, retry: bool) {
+        log::info!("fluor msgbox [{msgtype}] {title}: {text} (retry: {retry})");
+        // An error is the session telling us the link is gone. The picture goes grey and, when the core judged it worth retrying, the viewer reconnects (`check_link`) — a frozen last frame with nothing said was all a drop used to leave.
+        if msgtype.contains("error") {
+            *self.shared.lost.lock().unwrap() = Some(Lost { reason: text.to_owned(), retry });
+            self.shared.wake(Wake::Tick);
+        }
     }
 
     // ── everything below is not needed by a bare viewer (yet) ──
@@ -266,7 +298,12 @@ impl InvokeUiSession for FluorHandler {
     fn on_connected(&self, _conn_type: ConnType) {}
     fn update_privacy_mode(&self) {}
     fn set_permission(&self, _name: &str, _value: bool) {}
-    fn update_quality_status(&self, _qs: crate::client::QualityStatus) {}
+    // The host's latency probe lands here once a second, carrying its delay: the heartbeat a still desktop, which sends no frames, still has. The io_loop also calls this every second from its own clock with speed and fps and no delay — that one says nothing about the host and must not count.
+    fn update_quality_status(&self, qs: crate::client::QualityStatus) {
+        if qs.delay.is_some() {
+            self.shared.heard_now();
+        }
+    }
     fn set_connection_type(&self, _is_secured: bool, _direct: bool, stream_type: &str) {
         let kind = TransportKind::from_tag(stream_type);
         *self.shared.transport.lock().unwrap() = kind;
@@ -465,9 +502,80 @@ struct FluorViewer {
     dbg_org: (f32, f32),         // frame origin used to map
     dbg_rem: (i32, i32),         // resulting remote px sent (−1,−1 = off-frame)
     dbg_key: String,             // last keypress: logical key + text + path taken
+    // ── the link: a quiet or lost host greys the picture and the viewer reconnects ──
+    /// The picture is shown greyscale: the host has gone quiet, or the connection is lost.
+    grey: bool,
+    /// What the grey picture says, centred-left over it.
+    link_note: String,
+    /// The greyscale copy of the last frame, by frame generation, so a quiet screen is converted once and not on every redraw.
+    grey_frame: Option<(u64, Vec<u32>)>,
+    /// When the next reconnect may fire, and how many have fired since the host was last heard.
+    reconnect_at: Option<Instant>,
+    reconnect_tries: u32,
+}
+
+/// A frame in α + darkness packing, greyscale: each pixel's three channels become one, weighted 1:2:1 (green carries most of what an eye calls brightness), alpha kept.
+fn greyscale(pixels: &[u32]) -> Vec<u32> {
+    pixels
+        .iter()
+        .map(|&p| {
+            let r = (p >> 16) & 0xff;
+            let g = (p >> 8) & 0xff;
+            let b = p & 0xff;
+            let d = (r + (g << 1) + b) >> 2;
+            (p & 0xff00_0000) | (d << 16) | (d << 8) | d
+        })
+        .collect()
 }
 
 impl FluorViewer {
+    /// Read the link and act on it, once per tick: grey the picture when the host has gone quiet or the connection is lost, reconnect with backoff when it is worth it, and come back to colour the moment the host is heard again. `true` when what the screen should show changed.
+    fn check_link(&mut self) -> bool {
+        let now = Instant::now();
+        let heard = *self.shared.heard.lock().unwrap();
+        let lost = self.shared.lost.lock().unwrap().as_ref().map(|l| (l.reason.clone(), l.retry));
+        let quiet = heard.map(|t| now.duration_since(t));
+        let live = lost.is_none() && quiet.map_or(true, |q| q < STALL);
+        if live {
+            self.reconnect_at = None;
+            self.reconnect_tries = 0;
+            let changed = self.grey;
+            self.grey = false;
+            self.link_note.clear();
+            return changed;
+        }
+        // Worth reconnecting: the core said the error is retryable, or the host has been silent long past a blip with no error at all (the core's own timeout is thirty seconds away).
+        let retry = match &lost {
+            Some((_, retry)) => *retry,
+            None => quiet.is_some_and(|q| q >= RECONNECT_QUIET),
+        };
+        if retry {
+            let due = *self.reconnect_at.get_or_insert(now);
+            if now >= due {
+                self.reconnect_tries += 1;
+                log::info!("fluor: link lost — reconnecting (attempt {})", self.reconnect_tries);
+                self.session.reconnect(false);
+                // WHY the min: the shift grows with every attempt, and past 63 it overflows (a panic in debug builds); the waits stop being useful long before that, so they stop growing at 1 << RECONNECT_MAX_SHIFT seconds.
+                let wait = Duration::from_secs(1 << (self.reconnect_tries - 1).min(RECONNECT_MAX_SHIFT));
+                self.reconnect_at = Some(now + wait);
+            }
+        }
+        let silent = quiet.map(|q| format!("No signal for {} s", q.as_secs())).unwrap_or_else(|| "Not connected".to_owned());
+        let note = match &lost {
+            Some((reason, false)) => format!("Disconnected: {reason}"),
+            _ if retry => {
+                let wait = self.reconnect_at.map_or(0, |t| t.duration_since(now).as_secs());
+                let why = lost.as_ref().map(|(r, _)| format!(" ({r})")).unwrap_or_default();
+                format!("{silent}{why} — reconnecting in {wait} s, attempt {}", self.reconnect_tries + 1)
+            }
+            _ => silent,
+        };
+        let changed = !self.grey || note != self.link_note;
+        self.grey = true;
+        self.link_note = note;
+        changed
+    }
+
     /// Frame dimensions, or (0,0) if none yet.
     fn frame_dims(&self) -> (usize, usize) {
         let f = self.shared.frame.lock().unwrap();
@@ -677,7 +785,17 @@ impl FluorApp for FluorViewer {
         match event {
             Wake::Frame => {
                 self.cursor_only_hint = false;
+                // A frame from a host we had given up on brings the colour back now, not at the next tick.
+                if self.grey {
+                    self.check_link();
+                }
                 ctx.window.request_redraw()
+            }
+            Wake::Tick => {
+                if self.check_link() {
+                    self.cursor_only_hint = false;
+                    ctx.window.request_redraw()
+                }
             }
         }
         EventResponse::Pass
@@ -936,9 +1054,17 @@ impl FluorApp for FluorViewer {
                 draw_image(&mut canvas, &img.pixels, img.w, img.h, ccx, ccy, dwc, dhc, None);
             }
         }
+        // A quiet or lost link shows the last frame in greyscale: still there to read, plainly not live.
+        if self.grey && self.grey_frame.as_ref().map(|(g, _)| *g) != Some(f.gen) {
+            self.grey_frame = Some((f.gen, greyscale(&f.pixels)));
+        }
         {
+            let pixels: &[u32] = match (&self.grey_frame, self.grey) {
+                (Some((_, g)), true) => g,
+                _ => &f.pixels,
+            };
             let mut canvas = Canvas::new(target, bw, bh, ctx.damage);
-            draw_image(&mut canvas, &f.pixels, fw, fh, cx, cy, dw, dh, None);
+            draw_image(&mut canvas, pixels, fw, fh, cx, cy, dw, dh, None);
         }
         drop(f);
         // Connection strip along the very top, drawn OVER the video: a few pixels of colour
@@ -954,6 +1080,14 @@ impl FluorApp for FluorViewer {
         // the (opaque) video pixels ride through unchanged.
         for px in target.iter_mut() {
             *px = px.under(BACKDROP, BlendMode::Normal);
+        }
+        // What a grey picture means — no signal for how long, and when the next reconnect fires.
+        if self.grey && !self.link_note.is_empty() {
+            let size = bh as f32 / (1 << 5) as f32;
+            let (x, y) = (size, bh as f32 * 0.5);
+            let mut canvas = Canvas::new(target, bw, bh, ctx.damage);
+            ctx.text.draw_text_left(&mut canvas, &self.link_note, x + 1.5, y + 1.5, &TextStyle::new(size, HUD_SHADOW), None, None);
+            ctx.text.draw_text_left(&mut canvas, &self.link_note, x, y, &TextStyle::new(size, HUD_AMBER), None, None);
         }
         // ── On-screen diagnostic HUD (menu bar → Local → HUD). Drawn last so it sits over everything. ──
         if self.hud {
@@ -1180,6 +1314,15 @@ pub fn run(cmd: String, id: String, password: String, args: Vec<String>) {
 
     let shared = session.ui_handler.shared.clone();
 
+    // The link clock: twice a second, so silence is noticed with nothing arriving to announce it. A wake before the window exists is a no-op; the thread ends with the process.
+    {
+        let shared = shared.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(1 << 9));
+            shared.wake(Wake::Tick);
+        });
+    }
+
     // The io_loop is NOT started here. What the host must match is our WINDOW, not our
     // monitor — they differ by the menu bar, and asking for the monitor size meant a second,
     // corrective resolution change a moment later, with each change restarting the host's
@@ -1213,8 +1356,26 @@ pub fn run(cmd: String, id: String, password: String, args: Vec<String>) {
         dbg_org: (0.0, 0.0),
         dbg_rem: (0, 0),
         dbg_key: String::new(),
+        grey: false,
+        link_note: String::new(),
+        grey_frame: None,
+        reconnect_at: None,
+        reconnect_tries: 0,
     };
     if let Err(e) = run_app(app) {
         log::error!("fluor viewer event loop: {e:?}");
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::greyscale;
+
+    /// Greyscale keeps alpha and weights the three darkness channels 1:2:1.
+    #[test]
+    fn greyscale_keeps_alpha_and_weights_green_double() {
+        assert_eq!(greyscale(&[0xFF10_2030]), vec![0xFF20_2020]);
+        assert_eq!(greyscale(&[0x80FF_FFFF]), vec![0x80FF_FFFF]);
+        assert_eq!(greyscale(&[0x0000_0000]), vec![0x0000_0000]);
     }
 }
