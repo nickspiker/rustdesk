@@ -6924,11 +6924,11 @@ mod raii {
                 {
                     *WALLPAPER_REMOVER.lock().unwrap() = None;
                 }
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                display_service::restore_resolutions();
-                // Fleet virtual head goes away with the session, framebuffer back to physical.
+                // Fleet virtual head goes away with the session, framebuffer back to physical — BEFORE the resolutions are restored: the head is among the displays the session resized, and restoring it first lit it at its original size a moment before switching it off, one more monitor change for the desktop to rebuild its panels around.
                 #[cfg(target_os = "linux")]
                 crate::platform::linux::remove_virtual_monitor();
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                display_service::restore_resolutions();
                 #[cfg(windows)]
                 let _ = virtual_display_manager::reset_all();
                 #[cfg(target_os = "linux")]

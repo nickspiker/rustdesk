@@ -1899,6 +1899,8 @@ pub fn ensure_virtual_monitor(width: usize, height: usize, guest_tag: Option<&st
             true,
         ),
     };
+    // The persistent head coming back on after a session switched it off is a bring-up too, not a live resize: it goes to the right of every monitor that is showing, so the physical one never moves and stays monitor 0, where panel 1 (the full taskbar) lives. Left where X last had it — the origin — it shoved the real monitor aside every session and stranded it off the origin afterwards (field 2026-12-02: no taskbar on the only monitor after a disconnect).
+    let persistent_off = !fresh && active_mode_size(&output).is_none();
     let mode = fleet_mode_name(width, height);
     let params = cvt_modeline(width, height)
         .ok_or_else(|| hbb_common::anyhow::anyhow!("cvt produced no modeline for {width}x{height}"))?;
@@ -1939,6 +1941,11 @@ pub fn ensure_virtual_monitor(width: usize, height: usize, guest_tag: Option<&st
                 }
             },
         }
+    } else if persistent_off {
+        let x = right_edge_of_others(&output);
+        log::info!("fgtw vmon: bringing '{output}' up at {x},0, right of every monitor showing");
+        args.push("--pos".to_string());
+        args.push(format!("{x}x0"));
     }
     // Primary follows the head. The desktop folder's icons render on the primary monitor only (a
     // Nemo/Cinnamon rule with no per-monitor override), and new windows default there — so while a
@@ -1981,6 +1988,48 @@ fn reflow_after_resize(head: &str, width: usize, height: usize) {
             .output()
             .ok();
     }
+}
+
+/// The right edge of every connected output other than `head` that is showing something: where the head goes so nothing else has to move. 0 when nothing else shows.
+fn right_edge_of_others(head: &str) -> usize {
+    let Ok(out) = Command::new("xrandr").arg("--current").output() else { return 0 };
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .filter_map(parse_output_line)
+        .filter(|(name, state, _, has_mode)| name != head && state == "connected" && *has_mode)
+        .filter_map(|(name, ..)| Some(output_position(&text, &name)?.0 + output_size(&text, &name)?.0))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The xrandr arguments that switch `head` off and, in the same change, slide whatever still shows back to the origin.
+///
+/// One RandR change, so the desktop rebuilds its panels once, not twice. The slide repairs a layout an earlier session left behind — the physical monitor parked at x=2560 with nothing at the origin, which is how the taskbar went missing on the only monitor after a disconnect (field 2026-12-02).
+fn head_off_args(head: &str) -> Vec<String> {
+    let mut args = vec!["--output".to_string(), head.to_string(), "--off".to_string()];
+    let Ok(out) = Command::new("xrandr").arg("--current").output() else { return args };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let others: Vec<(String, usize, usize)> = text
+        .lines()
+        .filter_map(parse_output_line)
+        .filter(|(name, state, _, has_mode)| name != head && state == "connected" && *has_mode)
+        .filter_map(|(name, ..)| {
+            let (x, y) = output_position(&text, &name)?;
+            Some((name, x, y))
+        })
+        .collect();
+    // The smallest x and y among the outputs themselves, so every shifted position below stays at or above zero.
+    let (Some(min_x), Some(min_y)) = (others.iter().map(|o| o.1).min(), others.iter().map(|o| o.2).min()) else {
+        return args;
+    };
+    if min_x == 0 && min_y == 0 {
+        return args;
+    }
+    for (name, x, y) in &others {
+        log::info!("fgtw vmon: '{name}' slides back from {x},{y} to {},{} as the head goes", x - min_x, y - min_y);
+        args.extend(["--output".to_string(), name.clone(), "--pos".to_string(), format!("{}x{}", x - min_x, y - min_y)]);
+    }
+    args
 }
 
 /// `(x, y)` of an output's geometry token in an `xrandr --query` dump.
@@ -2032,7 +2081,7 @@ pub fn remove_virtual_monitor() {
         log::info!("fgtw vmon: '{output}' left on — no other monitor shows anything, and switching it off would leave X with no screen");
         return;
     }
-    Command::new("xrandr").args(["--output", &output, "--off"]).output().ok();
+    Command::new("xrandr").args(head_off_args(&output)).output().ok();
     restore_primary_after_head_off(&output);
     log::info!("fgtw vmon: '{output}' turned off, virtual head gone");
 }
@@ -2043,9 +2092,14 @@ pub fn remove_virtual_monitor() {
 ///
 /// Reads `xrandr --current` (no connector re-probe, so no flicker) every few seconds. Never switches off the last screen: with no session and no monitor nobody is looking, and an X screen with no output shrinks to its floor under every window.
 pub fn keep_idle_head_off() {
-    std::thread::spawn(|| loop {
+    // How long the head must sit lit and unclaimed before it is switched off. The desktop lights it while it starts up (login, a Cinnamon restart), and switching it off in the middle of that start rebuilt the panels under a shell still building them — twice on 2026-12-02 the switch-off came a second before Cinnamon aborted. Waiting lets the start finish; a session that wants the head claims it long before this.
+    let settle = std::time::Duration::from_secs(1 << 3);
+    std::thread::spawn(move || {
+    let mut lit_since: Option<std::time::Instant> = None;
+    loop {
         std::thread::sleep(std::time::Duration::from_secs(1 << 2));
         if HEAD_IN_USE.load(Ordering::Relaxed) {
+            lit_since = None;
             continue;
         }
         let Ok(out) = Command::new("xrandr").arg("--current").output() else { continue };
@@ -2069,16 +2123,22 @@ pub fn keep_idle_head_off() {
         let head_on = lines.iter().any(|(name, _, _, has_mode)| *name == head && *has_mode);
         let another_shows = lines.iter().any(|(name, state, _, has_mode)| *name != head && state == "connected" && *has_mode);
         if !head_on || !another_shows {
+            lit_since = None;
             continue;
         }
+        if lit_since.get_or_insert_with(std::time::Instant::now).elapsed() < settle {
+            continue;
+        }
+        lit_since = None;
         let _ops = HEAD_OPS.lock().unwrap();
         // A session may have claimed the head while we read the layout.
         if HEAD_IN_USE.load(Ordering::Relaxed) {
             continue;
         }
-        log::info!("fgtw vmon: '{head}' came on with no session holding it — switching it off");
-        Command::new("xrandr").args(["--output", &head, "--off"]).output().ok();
+        log::info!("fgtw vmon: '{head}' has sat lit with no session holding it — switching it off");
+        Command::new("xrandr").args(head_off_args(&head)).output().ok();
         restore_primary_after_head_off(&head);
+    }
     });
 }
 
@@ -2116,6 +2176,11 @@ fn restore_primary_after_head_off(head: &str) {
 pub fn change_resolution_directly(name: &str, width: usize, height: usize) -> ResultType<()> {
     // The virtual head resizes by driving a fresh mode, not a scale transform.
     if virtual_output_name().as_deref() == Some(name) {
+        // A head no session holds is switched off or about to be: "restoring" its size would only light it again.
+        if !HEAD_IN_USE.load(Ordering::Relaxed) {
+            log::info!("fgtw vmon: not resizing '{name}' — no session holds it");
+            return Ok(());
+        }
         return ensure_virtual_monitor(width, height, None);
     }
     // Never scale-transform a display that is not our head.
