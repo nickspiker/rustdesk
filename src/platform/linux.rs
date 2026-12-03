@@ -1879,7 +1879,13 @@ pub fn ensure_virtual_monitor(width: usize, height: usize, guest_tag: Option<&st
     let _ops = HEAD_OPS.lock().unwrap();
     HEAD_IN_USE.store(true, Ordering::Relaxed);
     if let Some(name) = virtual_output_name() {
-        if active_mode_size(&name) == Some((width, height)) {
+        // Right size AND, for the persistent head, already where head_layout puts it. A head left lit at the old spot (a restart mid-session keeps the layout it found) falls through to the full placement below.
+        let placed = VIRTUAL_OUTPUT.lock().unwrap().is_some() || {
+            let (pos, moves) = head_layout(&name, width);
+            let here = virtual_monitor_position().map(|(x, y)| format!("{x}x{y}"));
+            moves.is_empty() && here.as_deref() == Some(pos.as_str())
+        };
+        if placed && active_mode_size(&name) == Some((width, height)) {
             // Right size already — but primary may have wandered. Muffin re-applies its saved
             // layout on every hotplug (the physical monitor powering on), and that can hand
             // primary to the monitor while leaving the head's mode alone. The desktop icons
@@ -1899,7 +1905,7 @@ pub fn ensure_virtual_monitor(width: usize, height: usize, guest_tag: Option<&st
             true,
         ),
     };
-    // The persistent head coming back on after a session switched it off is a bring-up too, not a live resize: it goes to the right of every monitor that is showing, so the physical one never moves and stays monitor 0, where panel 1 (the full taskbar) lives. Left where X last had it — the origin — it shoved the real monitor aside every session and stranded it off the origin afterwards (field 2026-12-02: no taskbar on the only monitor after a disconnect).
+    // The persistent head coming back on after a session switched it off (logged as a bring-up). Left where X last had it — the origin — it shoved the real monitor aside every session and stranded it off the origin afterwards (field 2026-12-02); it is placed by head_layout below instead.
     let persistent_off = !fresh && active_mode_size(&output).is_none();
     let mode = fleet_mode_name(width, height);
     let params = cvt_modeline(width, height)
@@ -1913,8 +1919,7 @@ pub fn ensure_virtual_monitor(width: usize, height: usize, guest_tag: Option<&st
         .ok();
     Command::new("xrandr").args(["--addmode", &output, &mode]).output().ok();
     let mut args = vec!["--output".to_string(), output.clone(), "--mode".to_string(), mode.clone()];
-    // Only a FRESH head gets positioned. A live resize passes no position args, so the head
-    // stays exactly where the user arranged it in the OS display settings.
+    // A commandeered connector (fresh) is placed where its guest last left it; a live resize of one passes no position args. The persistent head is placed by head_layout below, every time.
     if fresh {
         *VMON_GUEST_TAG.lock().unwrap() = guest_tag.map(|t| t.to_string());
         match guest_tag.and_then(saved_position).filter(|&(x, y)| {
@@ -1941,23 +1946,32 @@ pub fn ensure_virtual_monitor(width: usize, height: usize, guest_tag: Option<&st
                 }
             },
         }
-    } else if persistent_off {
-        let x = right_edge_of_others(&output);
-        log::info!("fgtw vmon: bringing '{output}' up at {x},0, right of every monitor showing");
+    }
+    // The persistent head is placed on every bring-up AND every resize: at the origin with the local monitors immediately right of it (head_layout), the remote-left layout Muffin accepts and so leaves alone.
+    let mut locals_args = Vec::new();
+    if !fresh {
+        let (pos, moves) = head_layout(&output, width);
+        log::info!("fgtw vmon: '{output}' at {pos}, left of the local monitors{}", if persistent_off { " (bring-up)" } else { "" });
         args.push("--pos".to_string());
-        args.push(format!("{x}x0"));
+        args.push(pos);
+        locals_args = moves;
     }
     // Primary follows the head. The desktop folder's icons render on the primary monitor only (a
     // Nemo/Cinnamon rule with no per-monitor override), and new windows default there — so while a
     // session is up, the screen the person is actually looking at should own both.
     args.push("--primary".to_string());
+    // After the head's own options, so --pos and --primary above bind to the head, not to a local monitor.
+    args.extend(locals_args);
     let out = Command::new("xrandr").args(&args).output()?;
     if !out.status.success() {
         bail!("xrandr --output {output} --mode {mode}: {}", String::from_utf8_lossy(&out.stderr));
     }
     *VIRTUAL_OUTPUT.lock().unwrap() = Some(output.clone());
     log::info!("fgtw vmon: driving '{output}' at {width}x{height} (mode {mode}) as the virtual head");
-    reflow_after_resize(&output, width, height);
+    // Only a commandeered connector can come to overlap a neighbour; the persistent head was placed clear of them above.
+    if fresh {
+        reflow_after_resize(&output, width, height);
+    }
     Ok(())
 }
 
@@ -1990,45 +2004,60 @@ fn reflow_after_resize(head: &str, width: usize, height: usize) {
     }
 }
 
-/// The right edge of every connected output other than `head` that is showing something: where the head goes so nothing else has to move. 0 when nothing else shows.
-fn right_edge_of_others(head: &str) -> usize {
-    let Ok(out) = Command::new("xrandr").arg("--current").output() else { return 0 };
+/// Nick's layout (2026-12-02): the remote head sits LEFT of the local monitors. Muffin, like mutter, refuses any layout that does not start at the origin with every monitor touching a neighbour, and on every monitor change re-applies its stored layout (~/.config/cinnamon-monitors.xml) over one it refuses — so a gap left of the head (the x=4096 anchor tried the same day) was undone within a second. The only remote-left layout Muffin keeps: the head at 0,0 and the local monitors immediately right of it, at the head's width.
+
+/// The connected outputs other than `head` that are showing something, with their positions: the local monitors.
+fn locals_now(head: &str) -> Vec<(String, usize, usize)> {
+    let Ok(out) = Command::new("xrandr").arg("--current").output() else { return Vec::new() };
     let text = String::from_utf8_lossy(&out.stdout);
     text.lines()
-        .filter_map(parse_output_line)
-        .filter(|(name, state, _, has_mode)| name != head && state == "connected" && *has_mode)
-        .filter_map(|(name, ..)| Some(output_position(&text, &name)?.0 + output_size(&text, &name)?.0))
-        .max()
-        .unwrap_or(0)
-}
-
-/// The xrandr arguments that switch `head` off and, in the same change, slide whatever still shows back to the origin.
-///
-/// One RandR change, so the desktop rebuilds its panels once, not twice. The slide repairs a layout an earlier session left behind — the physical monitor parked at x=2560 with nothing at the origin, which is how the taskbar went missing on the only monitor after a disconnect (field 2026-12-02).
-fn head_off_args(head: &str) -> Vec<String> {
-    let mut args = vec!["--output".to_string(), head.to_string(), "--off".to_string()];
-    let Ok(out) = Command::new("xrandr").arg("--current").output() else { return args };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let others: Vec<(String, usize, usize)> = text
-        .lines()
         .filter_map(parse_output_line)
         .filter(|(name, state, _, has_mode)| name != head && state == "connected" && *has_mode)
         .filter_map(|(name, ..)| {
             let (x, y) = output_position(&text, &name)?;
             Some((name, x, y))
         })
-        .collect();
-    // The smallest x and y among the outputs themselves, so every shifted position below stays at or above zero.
-    let (Some(min_x), Some(min_y)) = (others.iter().map(|o| o.1).min(), others.iter().map(|o| o.2).min()) else {
-        return args;
+        .collect()
+}
+
+/// The xrandr arguments that move the local monitors as a group so their left edge sits at `target_x` and their top at 0, their arrangement among themselves kept. Empty when they are already there.
+fn locals_to(locals: &[(String, usize, usize)], target_x: usize) -> Vec<String> {
+    // The group's own left and top edges, so every shifted position below stays at or above zero.
+    let (Some(left), Some(top)) = (locals.iter().map(|l| l.1).min(), locals.iter().map(|l| l.2).min()) else {
+        return Vec::new();
     };
-    if min_x == 0 && min_y == 0 {
-        return args;
+    if left == target_x && top == 0 {
+        return Vec::new();
     }
-    for (name, x, y) in &others {
-        log::info!("fgtw vmon: '{name}' slides back from {x},{y} to {},{} as the head goes", x - min_x, y - min_y);
-        args.extend(["--output".to_string(), name.clone(), "--pos".to_string(), format!("{}x{}", x - min_x, y - min_y)]);
+    let mut args = Vec::new();
+    for (name, x, y) in locals {
+        let (nx, ny) = (x - left + target_x, y - top);
+        log::info!("fgtw vmon: '{name}' moves from {x},{y} to {nx},{ny}");
+        args.extend(["--output".to_string(), name.clone(), "--pos".to_string(), format!("{nx}x{ny}")]);
     }
+    args
+}
+
+/// Where the persistent head goes at `width`, and how the local monitors move with it: the head at the origin, the local monitors immediately to its right, top-aligned — the one remote-left layout Muffin accepts. With no local monitor showing, the head sits alone at the origin.
+/// Returns the head's `--pos` value and the arguments that move the local monitors (empty when they stay put).
+fn head_layout(head: &str, width: usize) -> (String, Vec<String>) {
+    head_layout_for(&locals_now(head), width)
+}
+
+/// [`head_layout`] for a given set of local monitors — the arithmetic alone, so it can be tested without a display.
+fn head_layout_for(locals: &[(String, usize, usize)], width: usize) -> (String, Vec<String>) {
+    if locals.is_empty() {
+        return ("0x0".to_string(), Vec::new());
+    }
+    ("0x0".to_string(), locals_to(locals, width))
+}
+
+/// The xrandr arguments that switch `head` off and, in the same change, slide the local monitors back to the origin.
+///
+/// One RandR change, so the desktop rebuilds its panels once, not twice — and a layout Muffin accepts (it starts at the origin), so it has nothing to undo. Without the slide the physical monitor was left alone at x=2560 (field 2026-12-02).
+fn head_off_args(head: &str) -> Vec<String> {
+    let mut args = vec!["--output".to_string(), head.to_string(), "--off".to_string()];
+    args.extend(locals_to(&locals_now(head), 0));
     args
 }
 
@@ -3089,5 +3118,36 @@ pub fn has_gnome_shortcuts_inhibitor_permission() -> bool {
             log::debug!("Failed to query shortcuts inhibitor permission: {}", e);
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod head_layout_tests {
+    use super::{head_layout_for, locals_to};
+
+    fn dp(x: usize) -> Vec<(String, usize, usize)> {
+        vec![("DisplayPort-0".to_string(), x, 0)]
+    }
+
+    /// The remote takes the origin and the local monitor sits immediately right of it — the only remote-left layout Muffin accepts.
+    #[test]
+    fn the_head_takes_the_origin_and_the_local_monitor_follows_it() {
+        assert_eq!(head_layout_for(&dp(0), 2560), ("0x0".to_string(), vec!["--output".into(), "DisplayPort-0".into(), "--pos".into(), "2560x0".into()]));
+        assert_eq!(head_layout_for(&dp(2560), 2560), ("0x0".to_string(), Vec::new()), "already in place: nothing moves");
+        assert_eq!(head_layout_for(&dp(2560), 3840).1, ["--output", "DisplayPort-0", "--pos", "3840x0"]);
+    }
+
+    /// With no local monitor showing, the head is the screen, at the origin.
+    #[test]
+    fn a_head_alone_sits_at_the_origin() {
+        assert_eq!(head_layout_for(&[], 2560), ("0x0".to_string(), Vec::new()));
+    }
+
+    /// Local monitors move as a group, their arrangement kept, and back to the origin when the head goes.
+    #[test]
+    fn local_monitors_move_as_a_group() {
+        let locals = vec![("A".to_string(), 2560, 0), ("B".to_string(), 4480, 0)];
+        assert_eq!(locals_to(&locals, 0), ["--output", "A", "--pos", "0x0", "--output", "B", "--pos", "1920x0"]);
+        assert!(locals_to(&[("A".to_string(), 0, 0)], 0).is_empty());
     }
 }
