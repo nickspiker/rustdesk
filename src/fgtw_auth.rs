@@ -167,11 +167,15 @@ fn choose_desktop_root() -> tohu::device::DesktopRoot {
         .as_ref()
         .and_then(|c| c.genesis_handle_proof())
         .or_else(|| session_roots().map(|(hp, _)| hp));
-    // A fresh fold, not the cache's: the cache is from before the move by definition. A service starting with the network still coming up gets a few tries before the cache stands in.
+    // The cache decides when it names either key: fgtw.org is the last resort, and every use of the device key waits on this choice (field 2026-12-07: the network half down, five fetches of ~4 min each, and every guest on a grey screen for 20 minutes behind them). It only cannot when it predates a move to a key it does not list yet; then fgtw.org is asked — a few times for a service starting ahead of the network, each bounded.
+    let cached_members = cached.as_ref().and_then(|c| c.fold().ok());
+    let cache_decides = cached_members.as_ref().is_some_and(|m| m.contains(&papers_pk) || m.contains(&legacy_pk));
     let mut fresh = None;
-    if let Some(hp) = hp {
+    if let Some(hp) = hp.filter(|_| !cache_decides) {
         for attempt in 0..5 {
-            match fgtw::client::fetch(&RdTransport::auth(), &hp) {
+            let fetched = bounded(std::time::Duration::from_secs(1 << 3), move || fgtw::client::fetch(&RdTransport::auth(), &hp))
+                .unwrap_or_else(|| Err("no answer within 8 s".into()));
+            match fetched {
                 Ok(Some(chain)) => {
                     *RECENT.lock().unwrap() = Some((hp, std::time::Instant::now(), chain.clone()));
                     fresh = Some(chain);
@@ -369,41 +373,57 @@ fn current_chain(handle_proof: &[u8; 32]) -> Result<MembershipBlob, String> {
     let cached = ChainCache::load();
     let cached_chain = cached.as_ref().and_then(|c| c.chain());
     let cached_is_this_fleet = cached_chain.as_ref().and_then(|c| c.genesis_handle_proof()) == Some(*handle_proof);
-    let cached_tip = cached_chain.as_ref().and_then(|c| c.fold_with_ts().ok()).map(|(_, t)| t).unwrap_or(i64::MIN);
-    match fgtw::client::fetch(&RdTransport::auth(), handle_proof) {
-        Ok(Some(fresh)) => {
-            let (members, tip) = fresh.fold_with_ts().map_err(|e| format!("fetched fleet does not fold: {e:?}"))?;
-            if cached_is_this_fleet && tip < cached_tip {
-                // Fresh fetch is older than what we hold (eventual-consistency lag) — keep cached.
-                return Ok(cached_chain.unwrap());
-            }
-            // Cache only our own fleet: a chain we are a member of.
-            if let Ok(me) = device_keypair() {
-                if members.contains(&me.public.to_bytes()) {
-                    // Keep the fan-out document we already hold; the epoch check refreshes it separately.
-                    let fanout_doc = cached.as_ref().and_then(|c| c.fanout_doc.clone());
-                    if let Err(e) = (ChainCache { blob: fresh.to_vsf_bytes().map_err(|e| format!("{e}"))?, fanout_doc, fetched_at: now_secs() }).save() {
-                        log::warn!("fgtw cache update failed: {e}");
-                    }
-                }
-            }
-            Ok(fresh)
+    // WHY saturating: fetched_at is read from disk and the clock can step back past it; a plain subtraction would underflow (a panic in debug). A future stamp reads as age 0, i.e. fresh — the same as the offline path below has always treated it.
+    let age = cached.as_ref().map(|c| now_secs().saturating_sub(c.fetched_at));
+    // A chain this host refreshed moments ago answers alone: fgtw.org is the last resort, not a step in every handshake.
+    if cached_is_this_fleet && age.is_some_and(|a| a < CHAIN_FRESH_SECS) {
+        if let Some(chain) = cached_chain {
+            return Ok(chain);
         }
-        Ok(None) => Err("no fleet chain exists for that identity".into()),
-        Err(e) => {
-            let Some(c) = cached else { return Err(format!("fgtw unreachable and no cached chain: {e}")) };
-            if !cached_is_this_fleet {
-                return Err(format!("fgtw unreachable and the cached chain is for a different fleet: {e}"));
-            }
-            let age = now_secs().saturating_sub(c.fetched_at);
-            if age <= cache_max_age() {
-                log::info!("fgtw offline ({e}); using cached fleet chain ({age}s old)");
-                cached_chain.ok_or_else(|| "cached chain unreadable".to_string())
-            } else {
-                Err(format!("fgtw unreachable and cache stale ({age}s): {e}"))
+    }
+    let hp = *handle_proof;
+    let fetched = bounded(FETCH_BUDGET, move || fetch_and_cache(&hp));
+    let e = match fetched {
+        Some(Ok(Some(chain))) => return Ok(chain),
+        Some(Ok(None)) => return Err("no fleet chain exists for that identity".into()),
+        Some(Err(e)) => e,
+        None => format!("fgtw.org did not answer within {} s", FETCH_BUDGET.as_secs()),
+    };
+    let Some(age) = age else { return Err(format!("fgtw unreachable and no cached chain: {e}")) };
+    if !cached_is_this_fleet {
+        return Err(format!("fgtw unreachable and the cached chain is for a different fleet: {e}"));
+    }
+    if age <= cache_max_age() {
+        log::info!("fgtw offline ({e}); using cached fleet chain ({age}s old)");
+        cached_chain.ok_or_else(|| "cached chain unreadable".to_string())
+    } else {
+        Err(format!("fgtw unreachable and cache stale ({age}s): {e}"))
+    }
+}
+
+/// Fetch the chain from fgtw.org and keep it in the cache when it names this device and is no older than what the cache holds. `Ok(None)`: no chain exists for that identity. Runs to completion even after [`current_chain`] has stopped waiting, so a late answer still refreshes the cache.
+fn fetch_and_cache(handle_proof: &[u8; 32]) -> Result<Option<MembershipBlob>, String> {
+    let Some(fresh) = fgtw::client::fetch(&RdTransport::auth(), handle_proof)? else { return Ok(None) };
+    let cached = ChainCache::load();
+    let cached_chain = cached.as_ref().and_then(|c| c.chain());
+    let cached_is_this_fleet = cached_chain.as_ref().and_then(|c| c.genesis_handle_proof()) == Some(*handle_proof);
+    let cached_tip = cached_chain.as_ref().and_then(|c| c.fold_with_ts().ok()).map(|(_, t)| t).unwrap_or(i64::MIN);
+    let (members, tip) = fresh.fold_with_ts().map_err(|e| format!("fetched fleet does not fold: {e:?}"))?;
+    if cached_is_this_fleet && tip < cached_tip {
+        // Fresh fetch is older than what we hold (eventual-consistency lag) — keep cached.
+        return Ok(cached_chain);
+    }
+    // Cache only our own fleet: a chain we are a member of.
+    if let Ok(me) = device_keypair() {
+        if members.contains(&me.public.to_bytes()) {
+            // Keep the fan-out document we already hold; the epoch check refreshes it separately.
+            let fanout_doc = cached.as_ref().and_then(|c| c.fanout_doc.clone());
+            if let Err(e) = (ChainCache { blob: fresh.to_vsf_bytes().map_err(|e| format!("{e}"))?, fanout_doc, fetched_at: now_secs() }).save() {
+                log::warn!("fgtw cache update failed: {e}");
             }
         }
     }
+    Ok(Some(fresh))
 }
 
 /// How long a guest-side read may reuse a chain or fleet key this process fetched moments ago. Measured 2026-11-26: a roster cost ~6.5 s of sequential fgtw.org round trips (chain fetch and fold, fan-out recovery, fleet state), and a connect paid it again in the handshake right after its lookup — every one of those within the same few seconds.
@@ -448,18 +468,39 @@ fn recent_fleet_key(t: &RdTransport, handle_proof: &[u8; 32], identity_seed: &[u
     fleet_key(t, handle_proof, identity_seed)
 }
 
+/// The longest a host waits on fgtw.org inside a guest's handshake before trusting its cache. The transport asks for AUTH_TIMEOUT_SECS, but the HTTP client's first-contact TLS probe waits ~30 s per TLS stack whatever is asked (field 2026-12-07: DNS hanging, every fetch a minute, every guest left on a grey screen), so the wait is bounded here.
+const FETCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(1 << 2);
+/// A cached chain this young is used as it is, no fgtw.org at all: fgtw.org is the last resort, not a step in every handshake (Nick, 2026-12-07). A removal reaches a host within this long.
+const CHAIN_FRESH_SECS: u64 = 1 << 6;
+
+/// Run `f` on its own thread and wait at most `budget` for it. `None` when it is still running — it finishes on its own, and anything it caches is kept for the next call.
+fn bounded<T: Send + 'static>(budget: std::time::Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(budget).ok()
+}
+
 /// The fleet's current fan-out with its provenance verified from public data — the envelope signature, its signer being the rotator, the rotator being in `members` — so a stateless host can read the epoch public bundle it checks a guest's proof against. Cached alongside the chain; offline, the cached document is re-verified against the (cached) member set within the same staleness bound.
 fn current_fanout(handle_proof: &[u8; 32], members: &[[u8; 32]]) -> Result<fgtw::fanout::Fanout, String> {
-    match fgtw::client::fetch_fanout_verified(&RdTransport::auth(), handle_proof, members) {
-        Ok(Some((f, doc))) => {
+    // Bounded like the chain: a late answer still lands in the cache for the next guest.
+    let (hp, m) = (*handle_proof, members.to_vec());
+    let fetched = bounded(FETCH_BUDGET, move || {
+        let r = fgtw::client::fetch_fanout_verified(&RdTransport::auth(), &hp, &m);
+        if let Ok(Some((_, doc))) = &r {
             if let Some(mut c) = ChainCache::load() {
-                c.fanout_doc = Some(doc);
+                c.fanout_doc = Some(doc.clone());
                 if let Err(e) = c.save() {
                     log::warn!("fgtw fan-out cache update failed: {e}");
                 }
             }
-            Ok(f)
         }
+        r.map(|o| o.map(|(f, _)| f))
+    })
+    .unwrap_or_else(|| Err(format!("fgtw.org did not answer within {} s", FETCH_BUDGET.as_secs())));
+    match fetched {
+        Ok(Some(f)) => Ok(f),
         Ok(None) => Err("no fan-out published for this fleet".into()),
         Err(e) => {
             let c = ChainCache::load().ok_or_else(|| format!("fgtw unreachable and no cached fan-out: {e}"))?;
@@ -1440,5 +1481,24 @@ mod tests {
         assert_eq!(back.chain().unwrap().fold().unwrap(), vec![a.public.to_bytes()]);
         // The identity seed is nowhere in the cache — only what the public chain already carries.
         assert!(!c.to_bytes().unwrap().windows(32).any(|w| w == [6u8; 32]));
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::bounded;
+    use std::time::{Duration, Instant};
+
+    /// A quick answer comes back; a slow one is given up on at the budget, not waited out.
+    #[test]
+    fn bounded_returns_quick_answers_and_gives_up_on_slow_ones() {
+        assert_eq!(bounded(Duration::from_secs(1), || 7), Some(7));
+        let t = Instant::now();
+        let slow = bounded(Duration::from_millis(1 << 7), || {
+            std::thread::sleep(Duration::from_secs(1 << 2));
+            7
+        });
+        assert_eq!(slow, None);
+        assert!(t.elapsed() < Duration::from_secs(1), "waited {:?}", t.elapsed());
     }
 }
