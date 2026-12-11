@@ -142,6 +142,17 @@ impl KcpStream {
     }
 }
 
+/// Send one KCP datagram to `peer`; a send that fails is a lost packet, which KCP retransmits like any other. A fleet session used to END on the first failure (field 2026-12-11: a session over a cellular link passed the handshake, then fell silent both ways until the host timed it out) — Linux fails a UDP send with "no buffer space" when a burst overflows the interface queue, and a video keyframe into a home upload is exactly that burst. Logged on the first failure and every 1024th after.
+#[cfg(feature = "fgtw")]
+async fn send_or_drop(udp: &UdpSocket, data: &[u8], peer: SocketAddr, failures: &mut u64) {
+    if let Err(e) = udp.send_to(data, peer).await {
+        if *failures & ((1 << 10) - 1) == 0 {
+            log::warn!("fleet KCP: send to {peer} failed ({e}); dropped, KCP resends — {} so far", *failures + 1);
+        }
+        *failures += 1;
+    }
+}
+
 // ── fleet direct paths (fgtw_direct.rs) ──
 //
 // The host keeps ONE fleet UDP socket for every peer — it is the port the router maps and the fleet publishes — so it cannot be `connect`ed to a peer, and its reader is a demux that hands each peer's datagrams to that peer's KCP session. The guest dials from a socket of its own and reads it here directly, dropping anyone else and any late signed probe.
@@ -163,14 +174,11 @@ impl KcpStream {
         let (stop_sender, mut stop_receiver) = oneshot::channel::<()>();
         let udp = udp_socket.clone();
         tokio::spawn(async move {
+            let mut send_failures = 0u64;
             loop {
                 tokio::select! {
                     _ = &mut stop_receiver => break,
-                    Some(data) = output.recv() => {
-                        if udp.send_to(&data.inner(), peer).await.is_err() {
-                            break;
-                        }
-                    }
+                    Some(data) = output.recv() => send_or_drop(&udp, &data.inner(), peer, &mut send_failures).await,
                     Some(packet) = rx.recv() => {
                         if packet.len() >= std::mem::size_of::<KcpPacketHeader>() {
                             input.send(packet.into()).await.ok();
@@ -208,16 +216,21 @@ impl KcpStream {
         let udp = udp_socket.clone();
         tokio::spawn(async move {
             let mut buf = vec![0; 1500];
+            let mut send_failures = 0u64;
             loop {
                 tokio::select! {
                     _ = &mut stop_receiver => break,
-                    Some(data) = output.recv() => {
-                        if udp.send_to(&data.inner(), peer).await.is_err() {
-                            break;
-                        }
-                    }
+                    Some(data) = output.recv() => send_or_drop(&udp, &data.inner(), peer, &mut send_failures).await,
                     result = udp.recv_from(&mut buf) => {
-                        let Ok((size, from)) = result else { break };
+                        let (size, from) = match result {
+                            Ok(r) => r,
+                            // A receive error on an unconnected UDP socket (an ICMP error for an earlier send, on some platforms) says nothing about this session. A short pause keeps a persistent one from spinning the loop.
+                            Err(e) => {
+                                log::debug!("fleet KCP: receive from {peer} failed: {e}");
+                                tokio::time::sleep(std::time::Duration::from_millis(1 << 4)).await;
+                                continue;
+                            }
+                        };
                         if from != peer
                             || size < std::mem::size_of::<KcpPacketHeader>()
                             || crate::fgtw_direct::is_signed_datagram(&buf[..size])
