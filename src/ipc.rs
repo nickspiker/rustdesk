@@ -119,7 +119,7 @@ impl Drop for UserMainIpcScope {
 fn fgtw_device_keys_for_session() -> SecretBytes {
     #[cfg(all(feature = "fgtw", target_os = "linux"))]
     {
-        if unsafe { libc::geteuid() } == 0 {
+        if crate::platform::is_root() {
             if let Some(b) = crate::fgtw_auth::signing_bundle() {
                 log::info!("fgtw: handed this device's derived signing keys to a session server over the service channel");
                 return SecretBytes(b.to_sealable_bytes());

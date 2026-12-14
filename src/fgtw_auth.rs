@@ -228,7 +228,7 @@ fn keys_from_root_service() -> Option<&'static SigningBundle> {
             if std::env::var_os("RUSTDESK_FGTW_FINGERPRINT").is_some_and(|v| !v.is_empty()) {
                 return None;
             }
-            if unsafe { libc::geteuid() } == 0 {
+            if crate::platform::is_root() {
                 return None;
             }
             match tohu::device::papers_root() {
