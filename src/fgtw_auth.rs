@@ -212,7 +212,42 @@ pub fn fgtw_url() -> String {
 /// The fleet device keypair for this machine — the same keypair photon derives, because
 /// both hash the same oracle bytes into the same Ed25519 seed.
 pub fn device_keypair() -> ResultType<Keypair> {
+    if let Some(b) = keys_from_root_service() {
+        return Ok(fgtw::pq::FleetSigner::keypair(b).clone());
+    }
     Ok(derive_device_keypair(&machine_fingerprint()?))
+}
+
+/// The device's signing keys as handed over by the root service, for a session server that cannot read the TPM itself — the login screen's server runs as the display manager's user, outside `tss` (field 2026-12-13: leviathan at its greeter derived the pre-TPM key, which the fleet no longer lists, and refused every connection). Asked once per process, only when the TPM answers this process with "permission denied"; any other case derives locally exactly as before, so a server running as the logged-in user is untouched.
+fn keys_from_root_service() -> Option<&'static SigningBundle> {
+    static K: OnceLock<Option<SigningBundle>> = OnceLock::new();
+    K.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            #[cfg(debug_assertions)]
+            if std::env::var_os("RUSTDESK_FGTW_FINGERPRINT").is_some_and(|v| !v.is_empty()) {
+                return None;
+            }
+            if unsafe { libc::geteuid() } == 0 {
+                return None;
+            }
+            match tohu::device::papers_root() {
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                _ => return None,
+            }
+            let bytes = std::thread::spawn(crate::ipc::fetch_fgtw_device_keys).join().ok().flatten();
+            match bytes.map(|b| SigningBundle::from_sealable_bytes(&b)) {
+                Some(Ok(bundle)) => {
+                    log::info!("fgtw: this process cannot read the TPM; signing with the device keys the root service derived");
+                    return Some(bundle);
+                }
+                Some(Err(e)) => log::warn!("fgtw: the root service's device keys did not parse ({e}); deriving locally"),
+                None => log::warn!("fgtw: the TPM is closed to this process and the root service did not answer; deriving locally (the device key may not be the fleet's)"),
+            }
+        }
+        None
+    })
+    .as_ref()
 }
 
 // ── roots: read from the session, never from disk ──
@@ -226,6 +261,9 @@ fn session_roots() -> Option<([u8; 32], [u8; 32])> {
 /// This device's full signing bundle — Ed25519 plus Falcon-512 and SPHINCS+, all derived from the machine fingerprint — computed once per process. Derivation costs about a second of SLH-DSA keygen, which is far too much per handshake and exactly right per launch.
 pub(crate) fn signing_bundle() -> Option<&'static SigningBundle> {
     static B: OnceLock<Option<SigningBundle>> = OnceLock::new();
+    if let Some(b) = keys_from_root_service() {
+        return Some(b);
+    }
     B.get_or_init(|| machine_fingerprint().ok().map(|fp| SigningBundle::derive(&fp))).as_ref()
 }
 

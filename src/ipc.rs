@@ -115,6 +115,33 @@ impl Drop for UserMainIpcScope {
 }
 
 #[inline]
+/// Root side of `Data::FgtwDeviceKeys`: this device's derived signing keys, or empty when this process is not root or not built with fleet auth (the asker then derives for itself).
+fn fgtw_device_keys_for_session() -> SecretBytes {
+    #[cfg(all(feature = "fgtw", target_os = "linux"))]
+    {
+        if unsafe { libc::geteuid() } == 0 {
+            if let Some(b) = crate::fgtw_auth::signing_bundle() {
+                log::info!("fgtw: handed this device's derived signing keys to a session server over the service channel");
+                return SecretBytes(b.to_sealable_bytes());
+            }
+        }
+    }
+    SecretBytes::default()
+}
+
+/// Session side of `Data::FgtwDeviceKeys`: ask the root service for the device's derived signing keys. Blocking (own runtime) — call it from a plain thread, never from inside a tokio runtime.
+#[cfg(all(feature = "fgtw", target_os = "linux"))]
+#[tokio::main(flavor = "current_thread")]
+pub async fn fetch_fgtw_device_keys() -> Option<Vec<u8>> {
+    let mut conn = connect_service(1000).await.ok()?;
+    conn.send(&Data::FgtwDeviceKeys(None)).await.ok()?;
+    // The root service derives the bundle on first ask (about a second of SPHINCS+ keygen), so the wait covers it.
+    match conn.next_timeout(8000).await {
+        Ok(Some(Data::FgtwDeviceKeys(Some(b)))) if !b.0.is_empty() => Some(b.0),
+        _ => None,
+    }
+}
+
 pub async fn connect_service(ms_timeout: u64) -> ResultType<ConnectionTmpl<ConnClient>> {
     connect(ms_timeout, crate::POSTFIX_SERVICE).await
 }
@@ -292,6 +319,16 @@ pub enum DataPortableService {
     CmShowElevation(bool),
 }
 
+/// Secret bytes on the IPC wire: serialized as plain bytes, never printed — `Data` is `Debug`, and a debug line of a message must not carry a device's signing keys.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
+#[serde(transparent)]
+pub struct SecretBytes(pub Vec<u8>);
+impl std::fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SecretBytes({} bytes)", self.0.len())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum Data {
@@ -342,6 +379,8 @@ pub enum Data {
     FS(FS),
     Test,
     SyncConfig(Option<Box<(Config, Config2)>>),
+    /// FGTW device keys from the root service to a session server that cannot read the TPM itself (the login screen's server runs as the display manager's user, which is not in `tss`). `None` asks; `Some` answers with the device's DERIVED signing keys (fgtw `SigningBundle::to_sealable_bytes`) — never the TPM root they come from, which also seals Photon's vault. Answered only on the protected `_service` channel, only by a root process; an empty answer means "derive it yourself".
+    FgtwDeviceKeys(Option<SecretBytes>),
     #[cfg(target_os = "windows")]
     ClipboardFile(ClipboardFile),
     ClipboardFileEnabled(bool),
@@ -527,6 +566,9 @@ pub async fn start(postfix: &str) -> ResultType<()> {
                                     if postfix == crate::POSTFIX_SERVICE {
                                         if matches!(&data, Data::SyncConfig(_)) {
                                             handle(data, &mut stream).await;
+                                        } else if matches!(&data, Data::FgtwDeviceKeys(None)) {
+                                            // The same channel's peer checks already ran: the active session's user or root, and this very executable.
+                                            allow_err!(stream.send(&Data::FgtwDeviceKeys(Some(fgtw_device_keys_for_session()))).await);
                                         } else {
                                             log::warn!(
                                                 "Rejected non-sync data on protected _service IPC channel: postfix={}, data_kind={:?}, peer_uid={:?}",
