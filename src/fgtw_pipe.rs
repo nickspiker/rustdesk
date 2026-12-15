@@ -629,7 +629,7 @@ pub async fn connect(
     })
     .await
     .map_err(|e| anyhow!("fleet lookup join: {e}"))?
-    .ok_or_else(|| anyhow!("{peer_id} is not a fleet peer with a published id"))?;
+    .ok_or_else(|| anyhow!("no address known for {peer_id}: not in the fleet roster, or the roster could not be read from fgtw.org and none was remembered on this device"))?;
 
     if let Some(dialled) = crate::fgtw_direct::dial(peer_id, device, paths).await {
         return Ok(dialled);

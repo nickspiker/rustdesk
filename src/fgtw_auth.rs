@@ -276,6 +276,8 @@ pub struct ChainCache {
     /// The last verified fan-out DOCUMENT (the signed `fanout_put` the worker stored), so a host can re-run the provenance check and read the epoch public bundle while the fleet server is unreachable. Public: the worker serves it to anyone holding the slot key.
     pub fanout_doc: Option<Vec<u8>>,
     pub fetched_at: u64,
+    /// The last fleet roster this device read (each device's RustDesk id and direct paths), sealed under a key only this device derives ([`roster_key`]) — NOT the fleet key, which itself needs fgtw.org to recover. What a dial falls back to when fgtw.org cannot be read (field 2026-12-14: Verizon guest Wi-Fi mangled every fgtw.org reply, and no dial ever started).
+    pub roster: Option<Vec<u8>>,
 }
 
 fn cache_path() -> PathBuf {
@@ -295,6 +297,9 @@ impl ChainCache {
         }
         // Fixed 8-byte LE, not VSF's auto-sized int: the `i`/`u` variants re-type on decode, so raw bytes round-trip cleanly.
         section.add_field("at", VsfType::hR(self.fetched_at.to_le_bytes().to_vec()));
+        if let Some(r) = &self.roster {
+            section.add_field("ro", VsfType::v(b'e', r.clone()));
+        }
         vsf::VsfBuilder::new()
             .creation_time_oscillations(vsf::eagle_time_oscillations())
             .add_section_direct(section)
@@ -318,7 +323,11 @@ impl ChainCache {
             Some(VsfType::ge(b)) if !b.is_empty() => Some(b.clone()),
             _ => None,
         };
-        Ok(Self { blob, fanout_doc, fetched_at })
+        let roster = match section.get_field("ro").and_then(|f| f.values.first()) {
+            Some(VsfType::v(b'e', b)) if !b.is_empty() => Some(b.clone()),
+            _ => None,
+        };
+        Ok(Self { blob, fanout_doc, fetched_at, roster })
     }
 
     pub fn load() -> Option<Self> {
@@ -456,7 +465,8 @@ fn fetch_and_cache(handle_proof: &[u8; 32]) -> Result<Option<MembershipBlob>, St
         if members.contains(&me.public.to_bytes()) {
             // Keep the fan-out document we already hold; the epoch check refreshes it separately.
             let fanout_doc = cached.as_ref().and_then(|c| c.fanout_doc.clone());
-            if let Err(e) = (ChainCache { blob: fresh.to_vsf_bytes().map_err(|e| format!("{e}"))?, fanout_doc, fetched_at: now_secs() }).save() {
+            let roster = cached.as_ref().and_then(|c| c.roster.clone());
+            if let Err(e) = (ChainCache { blob: fresh.to_vsf_bytes().map_err(|e| format!("{e}"))?, fanout_doc, fetched_at: now_secs(), roster }).save() {
                 log::warn!("fgtw cache update failed: {e}");
             }
         }
@@ -850,6 +860,135 @@ struct Published {
     paths: crate::fgtw_direct::PeerPaths,
 }
 
+/// How long a roster read waits on fgtw.org for the fleet state before the remembered roster stands in.
+const ROSTER_BUDGET: std::time::Duration = std::time::Duration::from_secs(1 << 3);
+
+/// The fleet state from fgtw.org — the fleet key, then the sealed settings: every device's published RustDesk id and direct paths, and the names set in Photon's Fleet page.
+fn read_fleet_state(hp: [u8; 32], seed: [u8; 32]) -> Result<(Vec<([u8; 32], Published)>, Vec<([u8; 32], String)>), String> {
+    let t = RdTransport::auth();
+    let key = recent_fleet_key(&t, &hp, &seed)?;
+    let fs = fgtw::client::pull_fstate(&t, &RdSealer, &hp, &key)?.unwrap_or_default();
+    // Names the user set in photon's Fleet page. Photon writes `fleet.name.<pkhex>` as a
+    // fleet-LINKED setting, so the value lives in the fleet-global layer, not the authoring
+    // device's own map. Same blob we already fetched for the ids — no extra round trip.
+    let names = fs
+        .global_settings
+        .iter()
+        .filter_map(|e| {
+            let hex = e.key.strip_prefix(SETTING_NAME_PREFIX)?;
+            let raw = decode_pubkey_hex(hex)?;
+            match &e.value {
+                VsfType::x(n) if !n.trim().is_empty() => Some((raw, n.trim().to_owned())),
+                _ => None,
+            }
+        })
+        .collect();
+    let published = fs
+        .device_settings
+        .into_iter()
+        .map(|d| {
+            let mut p = Published::default();
+            for e in d.entries {
+                match (e.key.as_str(), &e.value) {
+                    (SETTING_RUSTDESK_ID, VsfType::x(v)) => p.id = Some(v.clone()),
+                    (crate::fgtw_direct::SETTING_TCP, v) => p.paths.tcp = crate::fgtw_direct::set_from_value(v).unwrap_or_default(),
+                    (crate::fgtw_direct::SETTING_UDP, v) => p.paths.udp = crate::fgtw_direct::set_from_value(v).unwrap_or_default(),
+                    _ => {}
+                }
+            }
+            (d.device_pubkey, p)
+        })
+        .collect();
+    Ok((published, names))
+}
+
+/// The chain as a DIALLING device reads it: [`recent_chain`], and when fgtw.org cannot be read, this fleet's cached chain of any age. The staleness bound in [`current_chain`] guards a host admitting guests; a guest finding a host and checking its signed id loses nothing to a chain older than an hour — membership changes rarely, and the host checks the guest against its own fresh chain regardless.
+fn guest_chain(handle_proof: &[u8; 32]) -> Result<MembershipBlob, String> {
+    recent_chain(handle_proof).or_else(|e| {
+        let chain = ChainCache::load()
+            .and_then(|c| c.chain())
+            .filter(|c| c.genesis_handle_proof() == Some(*handle_proof))
+            .ok_or_else(|| format!("{e}; and no cached chain for this fleet"))?;
+        log::info!("fgtw: {e}; dialling against the cached chain");
+        Ok(chain)
+    })
+}
+
+/// The key the remembered roster is sealed under: derived from this device's own key, so only this device opens it, and with no network — unlike the fleet key, whose recovery needs fgtw.org.
+fn roster_key() -> Option<[u8; 32]> {
+    Some(blake3::derive_key("rustdesk 2026-12-14 remembered fleet roster", &device_keypair().ok()?.secret.to_bytes()))
+}
+
+/// The roster as a complete VSF document: one `device` section each — the device key, its RustDesk id, its TCP and UDP address sets.
+fn roster_doc(published: &[([u8; 32], Published)]) -> Option<Vec<u8>> {
+    let mut b = vsf::VsfBuilder::new().creation_time_oscillations(vsf::eagle_time_oscillations()).provenance_only();
+    for (dk, p) in published {
+        let mut fields = vec![("dk".to_string(), VsfType::ke(dk.to_vec()))];
+        if let Some(id) = &p.id {
+            fields.push(("id".to_string(), VsfType::x(id.clone())));
+        }
+        fields.push(("tcp".to_string(), crate::fgtw_direct::set_value(&p.paths.tcp)));
+        fields.push(("udp".to_string(), crate::fgtw_direct::set_value(&p.paths.udp)));
+        b = b.add_section("device", fields);
+    }
+    b.build().ok()
+}
+
+/// A roster document back to its devices; `None` unless it verifies.
+fn roster_from_doc(doc: &[u8]) -> Option<Vec<([u8; 32], Published)>> {
+    let (header, end) = vsf::verification::read_verified(doc, None).ok()?;
+    let mut out = Vec::new();
+    for s in header.sections(doc, end).ok()?.iter().filter(|s| s.name == "device") {
+        let dk: [u8; 32] = match s.get_field("dk").and_then(|f| f.values.first()) {
+            Some(VsfType::ke(b)) => b.as_slice().try_into().ok()?,
+            _ => continue,
+        };
+        let id = match s.get_field("id").and_then(|f| f.values.first()) {
+            Some(VsfType::x(v)) => Some(v.clone()),
+            _ => None,
+        };
+        let set = |name: &str| s.get_field(name).and_then(|f| f.values.first()).and_then(crate::fgtw_direct::set_from_value).unwrap_or_default();
+        out.push((dk, Published { id, paths: crate::fgtw_direct::PeerPaths { tcp: set("tcp"), udp: set("udp") } }));
+    }
+    Some(out)
+}
+
+/// Keep `published` as the remembered roster, sealed, in the chain cache. Written only when it changed: tile refreshes read the roster often.
+fn remember_roster(published: &[([u8; 32], Published)]) {
+    static LAST: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+    // Compared on the devices' contents, not the document: its creation stamp differs every build.
+    let mut h = blake3::Hasher::new();
+    for (dk, p) in published {
+        h.update(dk);
+        h.update(p.id.as_deref().unwrap_or("").as_bytes());
+        for a in p.paths.tcp.iter().chain(p.paths.udp.iter()) {
+            h.update(a.to_string().as_bytes());
+        }
+    }
+    let digest = *h.finalize().as_bytes();
+    if *LAST.lock().unwrap() == Some(digest) {
+        return;
+    }
+    let (Some(doc), Some(key), Some(mut cache)) = (roster_doc(published), roster_key(), ChainCache::load()) else { return };
+    match fgtw::client::FleetSealer::seal(&RdSealer, &doc, &key) {
+        Ok(sealed) => {
+            cache.roster = Some(sealed);
+            match cache.save() {
+                Ok(()) => *LAST.lock().unwrap() = Some(digest),
+                Err(e) => log::warn!("fgtw: could not remember the fleet roster: {e}"),
+            }
+        }
+        Err(e) => log::warn!("fgtw: could not seal the fleet roster: {e}"),
+    }
+}
+
+/// The roster this device last read, when fgtw.org cannot be read now.
+fn recalled_roster() -> Option<Vec<([u8; 32], Published)>> {
+    let sealed = ChainCache::load()?.roster?;
+    let doc = fgtw::client::FleetSealer::open(&RdSealer, &sealed, &roster_key()?).ok()?;
+    roster_from_doc(&doc)
+}
+
 /// The current fleet as the chooser shows it, every device probed for its best path. See [`fleet_roster_with`].
 pub fn fleet_roster() -> Result<Vec<FleetDevice>, String> {
     fleet_roster_with(true)
@@ -858,57 +997,35 @@ pub fn fleet_roster() -> Result<Vec<FleetDevice>, String> {
 /// The current fleet: every member, its name, its published id and direct paths, and — when `probe` — whether its pipe is open and the best direct path that answers right now. A connect only needs the ids and paths; the tiles need the probes.
 pub fn fleet_roster_with(probe: bool) -> Result<Vec<FleetDevice>, String> {
     let (hp, seed) = session_roots().ok_or("not logged in on this machine")?;
-    // The chain and the fleet key are independent fetches: side by side, not one after the other.
-    let (chain, key) = std::thread::scope(|s| {
-        let key = s.spawn(|| recent_fleet_key(&RdTransport::auth(), &hp, &seed));
-        let chain = recent_chain(&hp);
-        (chain, key.join().unwrap_or_else(|_| Err("fleet key recovery panicked".to_string())))
-    });
-    let members = chain?.fold().map_err(|e| format!("fleet does not fold: {e:?}"))?;
+    // The fleet state (fleet key, then the sealed settings) is fetched beside the chain, and waited for at most ROSTER_BUDGET: on a network that mangles fgtw.org every request stalls for a minute before failing, and the remembered roster should stand in within seconds.
+    let state = {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_fleet_state(hp, seed));
+        });
+        rx
+    };
+    let members = guest_chain(&hp)?.fold().map_err(|e| format!("fleet does not fold: {e:?}"))?;
     let me = device_keypair().map(|k| k.public.to_bytes()).ok();
     // The settings are best-effort: an unreachable slot or missing wrap degrades to names-only. A fleet is a handful of devices, so both lists are searched linearly.
     #[allow(clippy::type_complexity)]
-    let (published, names): (Vec<([u8; 32], Published)>, Vec<([u8; 32], String)>) = (|| -> Result<_, String> {
-        let t = RdTransport::auth();
-        let key = key?;
-        let fs = fgtw::client::pull_fstate(&t, &RdSealer, &hp, &key)?
-            .unwrap_or_default();
-        // Names the user set in photon's Fleet page. Photon writes `fleet.name.<pkhex>` as a
-        // fleet-LINKED setting, so the value lives in the fleet-global layer, not the authoring
-        // device's own map. Same blob we already fetched for the ids — no extra round trip.
-        let names = fs
-            .global_settings
-            .iter()
-            .filter_map(|e| {
-                let hex = e.key.strip_prefix(SETTING_NAME_PREFIX)?;
-                let raw = decode_pubkey_hex(hex)?;
-                match &e.value {
-                    VsfType::x(n) if !n.trim().is_empty() => Some((raw, n.trim().to_owned())),
-                    _ => None,
-                }
-            })
-            .collect();
-        let published = fs
-            .device_settings
-            .into_iter()
-            .map(|d| {
-                let mut p = Published::default();
-                for e in d.entries {
-                    match (e.key.as_str(), &e.value) {
-                        (SETTING_RUSTDESK_ID, VsfType::x(v)) => p.id = Some(v.clone()),
-                        (crate::fgtw_direct::SETTING_TCP, v) => p.paths.tcp = crate::fgtw_direct::set_from_value(v).unwrap_or_default(),
-                        (crate::fgtw_direct::SETTING_UDP, v) => p.paths.udp = crate::fgtw_direct::set_from_value(v).unwrap_or_default(),
-                        _ => {}
-                    }
-                }
-                (d.device_pubkey, p)
-            })
-            .collect();
-        Ok((published, names))
-    })()
-    .unwrap_or_else(|e| {
-        log::warn!("fgtw: fleet id map unavailable ({e}); chooser degrades to names-only");
-        (Vec::new(), Vec::new())
+    let (published, names): (Vec<([u8; 32], Published)>, Vec<([u8; 32], String)>) = state
+    .recv_timeout(ROSTER_BUDGET)
+    .unwrap_or_else(|_| Err(format!("fgtw.org did not answer within {} s", ROSTER_BUDGET.as_secs())))
+    .map(|(published, names)| {
+        remember_roster(&published);
+        (published, names)
+    })
+    .unwrap_or_else(|e| match recalled_roster() {
+        // fgtw.org is the last resort: the roster this device last read stands in, names falling back to the defaults.
+        Some(published) => {
+            log::info!("fgtw: fleet state unreadable ({e}); using the roster this device remembered");
+            (published, Vec::new())
+        }
+        None => {
+            log::warn!("fgtw: fleet id map unavailable ({e}) and none remembered; chooser degrades to names-only");
+            (Vec::new(), Vec::new())
+        }
     });
     // Every device is probed at once: each probe waits on the network, and one after another a fleet tab would take seconds per device to colour.
     let roster: Vec<FleetDevice> = std::thread::scope(|s| {
@@ -1120,7 +1237,7 @@ pub fn verify_hs_payload(
 pub fn verify_host_signed_id(signed_id: &[u8]) -> Option<(String, [u8; 32], [u8; 32])> {
     use hbb_common::sodiumoxide::crypto::sign;
     let (hp, _) = session_roots()?;
-    let members = recent_chain(&hp).ok()?.fold().ok()?;
+    let members = guest_chain(&hp).ok()?.fold().ok()?;
     for m in &members {
         // Reuse rustdesk's own IdPk decode (verify sig + parse) — same path secure_connection uses.
         if let Ok((id, box_pk)) = crate::common::decode_id_pk(signed_id, &sign::PublicKey(*m)) {
@@ -1512,7 +1629,7 @@ mod tests {
     fn chain_cache_round_trips_and_holds_no_root() {
         let a = kp(1);
         let chain = MembershipBlob::genesis(&a, [5u8; 32], &[6u8; 32], 100);
-        let c = ChainCache { blob: chain.to_vsf_bytes().unwrap(), fanout_doc: None, fetched_at: 99 };
+        let c = ChainCache { blob: chain.to_vsf_bytes().unwrap(), fanout_doc: None, fetched_at: 99, roster: None };
         let back = ChainCache::from_bytes(&c.to_bytes().unwrap()).unwrap();
         assert_eq!(back.blob, c.blob);
         assert_eq!(back.fetched_at, 99);
@@ -1538,5 +1655,33 @@ mod bounded_tests {
         });
         assert_eq!(slow, None);
         assert!(t.elapsed() < Duration::from_secs(1), "waited {:?}", t.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod roster_memory_tests {
+    use super::{roster_doc, roster_from_doc, Published, RdSealer};
+    use fgtw::client::FleetSealer;
+
+    /// A roster survives the document and the seal whole — ids, both address sets — and a wrong key opens nothing.
+    #[test]
+    fn a_remembered_roster_round_trips_sealed() {
+        let paths = crate::fgtw_direct::PeerPaths {
+            tcp: vec!["192.168.1.100:21118".parse().unwrap()],
+            udp: vec!["97.46.103.153:21118".parse().unwrap(), "[2600:100f::1]:21118".parse().unwrap()],
+        };
+        let roster = vec![
+            ([1u8; 32], Published { id: Some("1825817194".to_string()), paths: paths.clone() }),
+            ([2u8; 32], Published { id: None, paths: Default::default() }),
+        ];
+        let doc = roster_doc(&roster).expect("encodes");
+        let sealed = RdSealer.seal(&doc, &[7u8; 32]).unwrap();
+        assert!(RdSealer.open(&sealed, &[8u8; 32]).is_err(), "another device's key opens nothing");
+        let back = roster_from_doc(&RdSealer.open(&sealed, &[7u8; 32]).unwrap()).expect("decodes");
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].0, [1u8; 32]);
+        assert_eq!(back[0].1.id.as_deref(), Some("1825817194"));
+        assert_eq!(back[0].1.paths, paths);
+        assert_eq!(back[1].1.id, None);
     }
 }
