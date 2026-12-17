@@ -630,6 +630,10 @@ pub async fn connect(
     .await
     .map_err(|e| anyhow!("fleet lookup join: {e}"))?
     .ok_or_else(|| anyhow!("no address known for {peer_id}: not in the fleet roster, or the roster could not be read from fgtw.org and none was remembered on this device"))?;
+    // The attest holder on this computer (Photon) knows where the device is from its own traffic, often better than the roster: asked first, its addresses merged ahead of the published ones.
+    let paths = tokio::task::spawn_blocking(move || crate::fgtw_direct::with_photon(&device, paths))
+        .await
+        .map_err(|e| anyhow!("photon where join: {e}"))?;
 
     if let Some(dialled) = crate::fgtw_direct::dial(peer_id, device, paths).await {
         return Ok(dialled);

@@ -588,6 +588,80 @@ pub async fn dial(peer_id: &str, device: [u8; 32], paths: PeerPaths) -> Option<(
     None
 }
 
+// ── asking the attest holder on this computer (Photon) ──
+
+/// How long a dial waits on Photon's answer. Photon reads the ask under its own 500 ms deadline and answers from its core thread on the next wake (the Photon session, 2026-12-16: "give the client about 2 s"). No Photon is an instant refused connect, not this wait.
+const PHOTON_BUDGET: Duration = Duration::from_secs(1 << 1);
+
+/// Where Photon on this computer says `device` can be reached: the IPs of the sibling's signed address set (verified under the sibling's own key by fgtw's reader) and the address Photon has a working path to now. `None` when no Photon answers, it refuses, or this platform has no control socket. Photon's addresses are for its own ports, so only the IPs are taken (fgtw bridge `where`, 2026-12-16).
+#[cfg(unix)]
+fn photon_where(device: &[u8; 32]) -> Option<Vec<IpAddr>> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let path = fgtw::bridge::socket()?;
+    let ask = fgtw::bridge::where_ask(device).ok()?;
+    let mut s = UnixStream::connect(&path).ok()?;
+    s.set_read_timeout(Some(PHOTON_BUDGET)).ok()?;
+    s.set_write_timeout(Some(PHOTON_BUDGET)).ok()?;
+    s.write_all(&ask).ok()?;
+    s.shutdown(std::net::Shutdown::Write).ok()?;
+    let mut reply = Vec::new();
+    // An empty reply is no Photon on the socket or one too old to know the verb.
+    // WHY the take: the reply is another process's bytes; one address set and its eggs fit in far less, and a runaway answer must not grow this buffer without end.
+    s.take(1 << 20).read_to_end(&mut reply).ok()?;
+    match fgtw::bridge::where_read_answer(&reply, device) {
+        Ok(fgtw::bridge::WhereReply::Found { set, hint }) => {
+            let mut ips: Vec<IpAddr> = hint.map(|h| canon(h).ip()).into_iter().collect();
+            for a in set.addrs {
+                let ip = canon(a.addr).ip();
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+            Some(ips)
+        }
+        Ok(fgtw::bridge::WhereReply::Hint(h)) => Some(vec![canon(h).ip()]),
+        Ok(fgtw::bridge::WhereReply::Refused(why)) => {
+            log::info!("fgtw: Photon will not say where that device is: {why:?}");
+            None
+        }
+        Err(e) => {
+            log::info!("fgtw: Photon's where answer unreadable: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn photon_where(_device: &[u8; 32]) -> Option<Vec<IpAddr>> {
+    None
+}
+
+/// `paths` with what Photon knows about `device` added, best first: each IP Photon holds, paired with the port the device publishes for RustDesk (its direct server's for TCP, its fleet socket's for UDP; the default when it has published none). fgtw.org is the last resort; the holder on this computer, which reaches the device itself, comes first.
+pub fn with_photon(device: &[u8; 32], mut paths: PeerPaths) -> PeerPaths {
+    let Some(ips) = photon_where(device) else { return paths };
+    let default = crate::rendezvous_mediator::get_direct_port() as u16;
+    let tcp_port = paths.tcp.first().map_or(default, |a| a.port());
+    let udp_port = paths.udp.first().map_or(default, |a| a.port());
+    let (mut tcp, mut udp): (Vec<SocketAddr>, Vec<SocketAddr>) = (Vec::new(), Vec::new());
+    for ip in &ips {
+        tcp.push(SocketAddr::new(*ip, tcp_port));
+        udp.push(SocketAddr::new(*ip, udp_port));
+    }
+    log::info!("fgtw: Photon knows {} address(es) for this device", ips.len());
+    for a in paths.tcp.drain(..) {
+        if !tcp.contains(&a) {
+            tcp.push(a);
+        }
+    }
+    for a in paths.udp.drain(..) {
+        if !udp.contains(&a) {
+            udp.push(a);
+        }
+    }
+    PeerPaths { tcp: capped(tcp), udp: capped(udp) }
+}
+
 // ── the fleet tile's probe ──
 
 fn keep_best(best: &mut Option<PathTier>, t: PathTier) {

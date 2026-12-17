@@ -52,7 +52,7 @@ scrap = { path = "libs/scrap", features = ["wayland"] }
 hbb_common = { path = "libs/hbb_common" }
 # FGTW fleet auth (feature `fgtw`, default off). Path deps to the sibling TOKEN-stack
 # checkout; vanilla builds compile none of these and keep MSRV 1.75.
-fgtw = { path = "../fgtw", optional = true }
+fgtw = { path = "../fgtw", optional = true, features = ["bridge"] }
 tohu = { path = "../tohu", optional = true }
 ihi = { path = "../ihi", optional = true }
 vsf = { path = "../vsf", default-features = false, features = ["crypto", "inspect"], optional = true }
