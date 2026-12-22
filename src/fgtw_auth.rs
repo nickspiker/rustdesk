@@ -656,16 +656,12 @@ impl fgtw::client::FleetSealer for RdSealer {
     }
 }
 
-/// The fleet key for this device, or why we can't have it right now. `recover_or_establish`
-/// mints epoch 1 when this device is the genesis founder; a freshly-paired device whose wrap
-/// hasn't been rotated in yet gets `None` — that's the two-phase gate, not an error.
+/// The fleet key for this device, or why we can't have it right now: RECOVERED from this device's wrap in the fan-out, never minted. A freshly-paired device whose wrap hasn't been rotated in yet gets `None` — that's the two-phase gate, not an error.
+///
+/// RustDesk never mints a fleet key. A mint replaces the key every device's sealed state is under, and only an app that carries that state across the change (Photon's carrying mint) may do it. This used fgtw's recover_or_establish, which took a failed fan-out fetch for an absent fan-out and minted (field 2026-12-21: a Mac on flaky networks had re-keyed the fleet to fan-out revision 2798, and siblings read fleet state as aead::Error; fgtw now refuses that path too).
 fn fleet_key(t: &RdTransport, handle_proof: &[u8; 32], identity_seed: &[u8; 32]) -> Result<[u8; 32], String> {
     let kp = device_keypair().map_err(|e| e.to_string())?;
-    // The full bundle: an establish publishes a fan-out, held to the floor like every other envelope.
-    let key = match signing_bundle().filter(|b| fgtw::pq::FleetSigner::keypair(*b).public == kp.public) {
-        Some(b) => fgtw::client::recover_or_establish_fleet_key(t, handle_proof, b, identity_seed)?,
-        None => fgtw::client::recover_or_establish_fleet_key(t, handle_proof, &kp, identity_seed)?,
-    };
+    let key = fgtw::client::recover_fleet_key(t, handle_proof, &kp, identity_seed)?;
     let key = key.ok_or_else(|| "no fleet-key wrap for this device yet (awaiting sponsor rotation)".to_string())?;
     recent_key_put(handle_proof, key);
     Ok(key)
