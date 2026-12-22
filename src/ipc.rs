@@ -116,28 +116,29 @@ impl Drop for UserMainIpcScope {
 
 #[inline]
 /// Root side of `Data::FgtwDeviceKeys`: this device's derived signing keys, or empty when this process is not root or not built with fleet auth (the asker then derives for itself).
-fn fgtw_device_keys_for_session() -> SecretBytes {
+fn fgtw_device_keys_for_session() -> FgtwDeviceKeys {
     #[cfg(all(feature = "fgtw", target_os = "linux"))]
     {
         if crate::platform::is_root() {
             if let Some(b) = crate::fgtw_auth::signing_bundle() {
                 log::info!("fgtw: handed this device's derived signing keys to a session server over the service channel");
-                return SecretBytes(b.to_sealable_bytes());
+                let (held, successor) = b.to_sealable_bytes();
+                return FgtwDeviceKeys { held: SecretBytes(held), successor: SecretBytes(successor) };
             }
         }
     }
-    SecretBytes::default()
+    FgtwDeviceKeys::default()
 }
 
 /// Session side of `Data::FgtwDeviceKeys`: ask the root service for the device's derived signing keys. Blocking (own runtime) — call it from a plain thread, never from inside a tokio runtime.
 #[cfg(all(feature = "fgtw", target_os = "linux"))]
 #[tokio::main(flavor = "current_thread")]
-pub async fn fetch_fgtw_device_keys() -> Option<Vec<u8>> {
+pub async fn fetch_fgtw_device_keys() -> Option<FgtwDeviceKeys> {
     let mut conn = connect_service(1000).await.ok()?;
     conn.send(&Data::FgtwDeviceKeys(None)).await.ok()?;
     // The root service derives the bundle on first ask (about a second of SPHINCS+ keygen), so the wait covers it.
     match conn.next_timeout(8000).await {
-        Ok(Some(Data::FgtwDeviceKeys(Some(b)))) if !b.0.is_empty() => Some(b.0),
+        Ok(Some(Data::FgtwDeviceKeys(Some(k)))) if !k.held.0.is_empty() => Some(k),
         _ => None,
     }
 }
@@ -329,6 +330,13 @@ impl std::fmt::Debug for SecretBytes {
     }
 }
 
+/// The device's two signing bundles as `Data::FgtwDeviceKeys` carries them: the one it derives (Falcon-512 until the lattice move) and the Spirix bundle that succeeds it, each in fgtw's sealable form. Both, because a sealed Falcon bundle holds no seed for its successor; `successor` is empty when there is none to give.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
+pub struct FgtwDeviceKeys {
+    pub held: SecretBytes,
+    pub successor: SecretBytes,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum Data {
@@ -379,8 +387,8 @@ pub enum Data {
     FS(FS),
     Test,
     SyncConfig(Option<Box<(Config, Config2)>>),
-    /// FGTW device keys from the root service to a session server that cannot read the TPM itself (the login screen's server runs as the display manager's user, which is not in `tss`). `None` asks; `Some` answers with the device's DERIVED signing keys (fgtw `SigningBundle::to_sealable_bytes`) — never the TPM root they come from, which also seals Photon's vault. Answered only on the protected `_service` channel, only by a root process; an empty answer means "derive it yourself".
-    FgtwDeviceKeys(Option<SecretBytes>),
+    /// FGTW device keys from the root service to a session server that cannot read the TPM itself (the login screen's server runs as the display manager's user, which is not in `tss`). `None` asks; `Some` answers with the device's DERIVED signing keys (fgtw `SigningBundle::to_sealable_bytes`, the held bundle and its Spirix successor) — never the TPM root they come from, which also seals Photon's vault. Answered only on the protected `_service` channel, only by a root process; an empty answer means "derive it yourself".
+    FgtwDeviceKeys(Option<FgtwDeviceKeys>),
     #[cfg(target_os = "windows")]
     ClipboardFile(ClipboardFile),
     ClipboardFileEnabled(bool),

@@ -219,8 +219,9 @@ pub fn device_keypair() -> ResultType<Keypair> {
 }
 
 /// The device's signing keys as handed over by the root service, for a session server that cannot read the TPM itself — the login screen's server runs as the display manager's user, outside `tss` (field 2026-12-13: leviathan at its greeter derived the pre-TPM key, which the fleet no longer lists, and refused every connection). Asked once per process, only when the TPM answers this process with "permission denied"; any other case derives locally exactly as before, so a server running as the logged-in user is untouched.
-fn keys_from_root_service() -> Option<&'static SigningBundle> {
-    static K: OnceLock<Option<SigningBundle>> = OnceLock::new();
+/// Both bundles come over: a sealed Falcon bundle holds no seed for its Spirix successor, so a session server handed only that one could never follow the lattice move.
+fn keys_from_root_service() -> Option<&'static DeviceSigner> {
+    static K: OnceLock<Option<DeviceSigner>> = OnceLock::new();
     K.get_or_init(|| {
         #[cfg(target_os = "linux")]
         {
@@ -235,16 +236,38 @@ fn keys_from_root_service() -> Option<&'static SigningBundle> {
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
                 _ => return None,
             }
-            let bytes = std::thread::spawn(crate::ipc::fetch_fgtw_device_keys).join().ok().flatten();
-            match bytes.map(|b| SigningBundle::from_sealable_bytes(&b)) {
-                Some(Ok(bundle)) => {
-                    log::info!("fgtw: this process cannot read the TPM; signing with the device keys the root service derived");
-                    return Some(bundle);
+            let keys = std::thread::spawn(crate::ipc::fetch_fgtw_device_keys).join().ok().flatten();
+            let Some(keys) = keys else {
+                log::warn!("fgtw: the TPM is closed to this process and the root service did not answer; deriving locally (the device key may not be the fleet's)");
+                return None;
+            };
+            let held = match SigningBundle::from_sealable_bytes(&keys.held.0) {
+                Ok(b) => b,
+                Err(e) => {
+                    log::warn!("fgtw: the root service's device keys did not parse ({e}); deriving locally");
+                    return None;
                 }
-                Some(Err(e)) => log::warn!("fgtw: the root service's device keys did not parse ({e}); deriving locally"),
-                None => log::warn!("fgtw: the TPM is closed to this process and the root service did not answer; deriving locally (the device key may not be the fleet's)"),
-            }
+            };
+            // An empty successor is a root service with none to give (a held bundle already on the Spirix scheme); one that does not parse, or is not the same device, is refused with the rest.
+            let successor = if keys.successor.0.is_empty() {
+                None
+            } else {
+                match SigningBundle::from_sealable_bytes(&keys.successor.0) {
+                    Ok(s) if FleetSigner::keypair(&s).public == FleetSigner::keypair(&held).public => Some(s),
+                    Ok(_) => {
+                        log::warn!("fgtw: the root service's successor keys are another device's; deriving locally");
+                        return None;
+                    }
+                    Err(e) => {
+                        log::warn!("fgtw: the root service's successor keys did not parse ({e}); deriving locally");
+                        return None;
+                    }
+                }
+            };
+            log::info!("fgtw: this process cannot read the TPM; signing with the device keys the root service derived");
+            Some(DeviceSigner { held, successor })
         }
+        #[cfg(not(target_os = "linux"))]
         None
     })
     .as_ref()
@@ -258,13 +281,105 @@ fn session_roots() -> Option<([u8; 32], [u8; 32])> {
     Some((s.handle_proof, s.identity_seed))
 }
 
-/// This device's full signing bundle — Ed25519 plus Falcon-512 and SPHINCS+, all derived from the machine fingerprint — computed once per process. Derivation costs about a second of SLH-DSA keygen, which is far too much per handshake and exactly right per launch.
-pub(crate) fn signing_bundle() -> Option<&'static SigningBundle> {
-    static B: OnceLock<Option<SigningBundle>> = OnceLock::new();
+/// This device's signer — Ed25519, the lattice key, and SPHINCS+, all derived from the machine fingerprint — computed once per process. Derivation costs about a second of SLH-DSA keygen, which is far too much per handshake and exactly right per launch.
+pub(crate) fn signing_bundle() -> Option<&'static DeviceSigner> {
+    static B: OnceLock<Option<DeviceSigner>> = OnceLock::new();
     if let Some(b) = keys_from_root_service() {
         return Some(b);
     }
-    B.get_or_init(|| machine_fingerprint().ok().map(|fp| SigningBundle::derive(&fp))).as_ref()
+    B.get_or_init(|| machine_fingerprint().ok().map(|fp| DeviceSigner::of(SigningBundle::derive(&fp)))).as_ref()
+}
+
+/// This device's signer across the lattice move (fgtw::pq::LATTICE_MOVE), Photon's `DeviceSigner::Live`: the bundle it derives, whose lattice key is Falcon-512 until the move, and the Spirix bundle that succeeds it — one Ed25519 key and one SLH-DSA key under both.
+/// Photon on this machine signs as the same device, so the chain's word on which lattice key it knows this device by is Photon's as much as ours: once Photon declares the Spirix bundle, a Falcon egg from RustDesk is refused, and RustDesk must never declare Falcon back. Which key signs is therefore the chain's word and never this signer's choice: a chain op is asked for by the mask the chain declares for the device, and the egg comes from the key that mask names; an envelope and a declaration follow [`lattice_now`].
+#[derive(Clone)]
+pub(crate) struct DeviceSigner {
+    held: SigningBundle,
+    /// `None` when `held` is already on the Spirix scheme, or was handed over sealed without the seed of its successor.
+    successor: Option<SigningBundle>,
+}
+
+impl DeviceSigner {
+    fn of(held: SigningBundle) -> Self {
+        let successor = match held.lattice_scheme() {
+            scheme::FALCON512 => held.on_spirix(),
+            _ => None,
+        };
+        DeviceSigner { held, successor }
+    }
+
+    /// The signer that declares this device's bundle under the lattice move: the successor alone, signed by itself, once the build's switch is thrown — the declare that moves the chain's word. `None` when there is no move to make.
+    fn moving(&self) -> Option<SigningBundle> {
+        if pq::LATTICE_MOVE {
+            self.successor.clone()
+        } else {
+            None
+        }
+    }
+
+    /// The sealed bytes of both bundles, for the root service to hand to a session server that cannot read the TPM ([`keys_from_root_service`]). Secret keys: they go only over the protected service channel.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn to_sealable_bytes(&self) -> (Vec<u8>, Vec<u8>) {
+        (self.held.to_sealable_bytes(), self.successor.as_ref().map(|s| s.to_sealable_bytes()).unwrap_or_default())
+    }
+}
+
+impl FleetSigner for DeviceSigner {
+    fn keypair(&self) -> &Keypair {
+        self.held.keypair()
+    }
+
+    fn eggs(&self, msg: &[u8], schemes: scheme::Mask) -> Vec<Egg> {
+        // By the scheme asked for: the mask is the chain's word for this device on a chain op, and this signer's own bundle on an envelope or a declaration.
+        match &self.successor {
+            Some(spirix) if schemes & (1 << scheme::FN_DSA_512_SPIRIX) != 0 => spirix.eggs(msg, schemes),
+            _ => self.held.eggs(msg, schemes),
+        }
+    }
+
+    fn bundle(&self) -> Option<KeyBundle> {
+        match &self.successor {
+            Some(spirix) if lattice_now() => spirix.bundle(),
+            _ => self.held.bundle(),
+        }
+    }
+}
+
+/// No chain has said which lattice key it knows this device by.
+const LATTICE_NO_WORD: u8 = u8::MAX;
+
+/// The lattice scheme this device's own chain declares for it (`scheme::FALCON512` or `scheme::FN_DSA_512_SPIRIX`), taken from every chain of our fleet this process verifies ([`lattice_word`]); [`LATTICE_NO_WORD`] until one says. In memory only: the chain cache is the record, read for the word at the first signature.
+static LATTICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(LATTICE_NO_WORD);
+
+/// Take the chain's word for this device's lattice key from a chain of our fleet. One way only: a chain that declares the Spirix key never declares Falcon again (the fold refuses it), so an older copy read late does not turn the signer back.
+fn lattice_word(chain: &MembershipBlob, me: &[u8; 32]) {
+    use std::sync::atomic::Ordering;
+    if LATTICE.load(Ordering::Acquire) == scheme::FN_DSA_512_SPIRIX || !chain.is_member(me) {
+        return;
+    }
+    let mask = chain.declared_mask(me);
+    let Some(word) = [scheme::FN_DSA_512_SPIRIX, scheme::FALCON512].into_iter().find(|s| mask & (1 << s) != 0) else { return };
+    if LATTICE.swap(word, Ordering::AcqRel) != word && word == scheme::FN_DSA_512_SPIRIX {
+        log::info!("fgtw: the chain knows this device by its Spirix lattice key; it signs with that key from here on");
+    }
+}
+
+/// Whether this device signs its envelopes and states its bundle under the Spirix lattice key: the chain's word when it has given one, else the move's switch (a device in no chain yet joins under the key the build declares).
+fn lattice_now() -> bool {
+    use std::sync::atomic::Ordering;
+    // The first ask in a process reads the word off the cached chain, so a process that signs before it fetches any chain still signs with the key the chain knows.
+    static FROM_CACHE: std::sync::Once = std::sync::Once::new();
+    FROM_CACHE.call_once(|| {
+        let me = signing_bundle().map(|s| s.keypair().public.to_bytes());
+        if let (Some(chain), Some(me)) = (ChainCache::load().and_then(|c| c.chain()), me) {
+            lattice_word(&chain, &me);
+        }
+    });
+    match LATTICE.load(Ordering::Acquire) {
+        scheme::FN_DSA_512_SPIRIX => true,
+        scheme::FALCON512 => false,
+        _ => pq::LATTICE_MOVE,
+    }
 }
 
 // ── the public chain cache ──
@@ -463,6 +578,7 @@ fn fetch_and_cache(handle_proof: &[u8; 32]) -> Result<Option<MembershipBlob>, St
     // Cache only our own fleet: a chain we are a member of.
     if let Ok(me) = device_keypair() {
         if members.contains(&me.public.to_bytes()) {
+            lattice_word(&fresh, &me.public.to_bytes());
             // Keep the fan-out document we already hold; the epoch check refreshes it separately.
             let fanout_doc = cached.as_ref().and_then(|c| c.fanout_doc.clone());
             let roster = cached.as_ref().and_then(|c| c.roster.clone());
@@ -492,20 +608,39 @@ fn recent_chain(handle_proof: &[u8; 32]) -> Result<MembershipBlob, String> {
     Ok(chain)
 }
 
-/// The fleet key recovered in the last [`RECENT_SECS`] by this process, for reads only (opening the fleet state, the handshake's epoch proof). Never for a write: sealing fleet state under a key the fleet rotated a moment ago would hand every other device a blob it cannot open.
-static RECENT_KEY: Mutex<Option<([u8; 32], std::time::Instant, [u8; 32])>> = Mutex::new(None);
+/// The fleet key recovered in the last [`RECENT_SECS`] by this process, with the epoch signer its fan-out header names, for reads only (opening the fleet state, the handshake's epoch proof). Never for a write: sealing fleet state under a key the fleet rotated a moment ago would hand every other device a blob it cannot open.
+static RECENT_KEY: Mutex<Option<([u8; 32], std::time::Instant, [u8; 32], std::sync::Arc<SigningBundle>)>> = Mutex::new(None);
 
-fn recent_key_get(handle_proof: &[u8; 32]) -> Option<[u8; 32]> {
+fn recent_epoch_get(handle_proof: &[u8; 32]) -> Option<([u8; 32], std::sync::Arc<SigningBundle>)> {
     RECENT_KEY
         .lock()
         .unwrap()
         .as_ref()
-        .filter(|(hp, at, _)| hp == handle_proof && at.elapsed().as_secs() < RECENT_SECS)
-        .map(|(_, _, k)| *k)
+        .filter(|(hp, at, _, _)| hp == handle_proof && at.elapsed().as_secs() < RECENT_SECS)
+        .map(|(_, _, k, s)| (*k, s.clone()))
 }
 
-fn recent_key_put(handle_proof: &[u8; 32], key: [u8; 32]) {
-    *RECENT_KEY.lock().unwrap() = Some((*handle_proof, std::time::Instant::now(), key));
+fn recent_key_get(handle_proof: &[u8; 32]) -> Option<[u8; 32]> {
+    recent_epoch_get(handle_proof).map(|(k, _)| k)
+}
+
+fn recent_epoch_put(handle_proof: &[u8; 32], key: [u8; 32], epoch: std::sync::Arc<SigningBundle>) {
+    *RECENT_KEY.lock().unwrap() = Some((*handle_proof, std::time::Instant::now(), key, epoch));
+}
+
+/// The fleet key from this device's wrap in the fan-out, and the epoch signer the fan-out's header names: fgtw's `recover_fleet_key`, keeping the signer its header check derives. That derivation is about a second (an SLH-DSA keygen), and the handshake's epoch proof needs exactly that signer, so it is derived once per recovery rather than once more per handshake.
+/// The header names the signer, not this build: a fan-out written before the lattice move names the Falcon epoch bundle and one written after it the Spirix one, whatever `fgtw::pq::LATTICE_MOVE` says here, and a proof under the other would not verify.
+/// `Ok(None)`: no wrap for this device, or no fan-out a reader of this build can open (fgtw's `fanout:` errors, read as recover_fleet_key reads them).
+fn recover_epoch(t: &RdTransport, handle_proof: &[u8; 32], device_key: &Keypair, identity_seed: &[u8; 32]) -> Result<Option<([u8; 32], SigningBundle)>, String> {
+    let f = match fgtw::client::fetch_fanout_full(t, handle_proof) {
+        Ok(Some(f)) => f,
+        Ok(None) => return Ok(None),
+        Err(e) if e.starts_with("fanout:") => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Some(key) = fgtw::fanout::fanout_open(handle_proof, &f.kfp, &f.wraps, device_key, identity_seed) else { return Ok(None) };
+    let epoch = pq::epoch_bundle_named(&key, &f.epoch_pub).ok_or("fanout: header epoch bundle does not match the fleet key — tampered header")?;
+    Ok(Some((key, epoch)))
 }
 
 /// [`fleet_key`] for a read: the key recovered moments ago when there is one.
@@ -661,9 +796,8 @@ impl fgtw::client::FleetSealer for RdSealer {
 /// RustDesk never mints a fleet key. A mint replaces the key every device's sealed state is under, and only an app that carries that state across the change (Photon's carrying mint) may do it. This used fgtw's recover_or_establish, which took a failed fan-out fetch for an absent fan-out and minted (field 2026-12-21: a Mac on flaky networks had re-keyed the fleet to fan-out revision 2798, and siblings read fleet state as aead::Error; fgtw now refuses that path too).
 fn fleet_key(t: &RdTransport, handle_proof: &[u8; 32], identity_seed: &[u8; 32]) -> Result<[u8; 32], String> {
     let kp = device_keypair().map_err(|e| e.to_string())?;
-    let key = fgtw::client::recover_fleet_key(t, handle_proof, &kp, identity_seed)?;
-    let key = key.ok_or_else(|| "no fleet-key wrap for this device yet (awaiting sponsor rotation)".to_string())?;
-    recent_key_put(handle_proof, key);
+    let (key, epoch) = recover_epoch(t, handle_proof, &kp, identity_seed)?.ok_or_else(|| "no fleet-key wrap for this device yet (awaiting sponsor rotation)".to_string())?;
+    recent_epoch_put(handle_proof, key, std::sync::Arc::new(epoch));
     Ok(key)
 }
 
@@ -1146,13 +1280,16 @@ pub fn build_hs_payload(client_box_pk: &[u8; 32], host_sign_pk: &[u8; 32]) -> Op
         None => kp.eggs(&digest, mask),
     };
     // The epoch proof: only a device holding the CURRENT fleet key — one with a wrap under it, i.e. an unlocked member of this epoch — can derive the epoch bundle. A locked device cannot, sends no `ee`, and the host refuses it as LockedOut. Nothing else in the handshake can stand in for this.
-    let epoch_eggs = recent_key_get(&hp)
+    // Signed by the epoch bundle the fan-out header names (recover_epoch), which is what the host verifies against: across the lattice move a header may name either scheme.
+    let epoch_eggs = recent_epoch_get(&hp)
+        .map(|(_, s)| s)
         .or_else(|| {
-            let k = fgtw::client::recover_fleet_key(&RdTransport::auth(), &hp, &kp, &seed).ok().flatten()?;
-            recent_key_put(&hp, k);
-            Some(k)
+            let (k, s) = recover_epoch(&RdTransport::auth(), &hp, &kp, &seed).ok().flatten()?;
+            let s = std::sync::Arc::new(s);
+            recent_epoch_put(&hp, k, s.clone());
+            Some(s)
         })
-        .map(|k| pq::epoch_bundle(&k).eggs(&digest, EPOCH_TIER));
+        .map(|s| s.eggs(&digest, EPOCH_TIER));
     encode_hs_payload(&hp, &me, &eggs, epoch_eggs.as_deref())
 }
 
@@ -1255,8 +1392,7 @@ pub fn adopt_session() -> Result<String, String> {
     let device_key = device_keypair().map_err(|e| e.to_string())?;
     let t = RdTransport::enroll();
     // The fleet-key gate: only current members hold a wrap in the fan-out.
-    fgtw::client::recover_fleet_key(&t, &hp, &device_key, &seed)?
-        .ok_or("this device has no fleet-key wrap yet (not a member, or awaiting sponsor rotation)")?;
+    recover_epoch(&t, &hp, &device_key, &seed)?.ok_or("this device has no fleet-key wrap yet (not a member, or awaiting sponsor rotation)")?;
     let chain = current_chain(&hp)?;
     let members = chain.fold().map_err(|e| format!("fleet does not fold: {e:?}"))?;
     seed_rustdesk_identity(&device_key);
@@ -1267,11 +1403,19 @@ pub fn adopt_session() -> Result<String, String> {
 
 /// Publish this device's key bundle to the chain, off-thread — what lifts this device to three eggs, and, when the last member does it, lifts the fleet's floor. Idempotent; no-op for a device with nothing beyond Ed25519.
 fn declare_own_bundle(handle_proof: &[u8; 32]) {
-    let Some(bundle) = signing_bundle() else { return };
+    let Some(signer) = signing_bundle() else { return };
     let hp = *handle_proof;
-    std::thread::spawn(move || match fgtw::client::declare_device(&RdTransport::enroll(), bundle, &hp) {
-        Ok(()) => log::info!("fgtw: key bundle declared (or already on the chain)"),
-        Err(e) => log::warn!("fgtw: key-bundle declare failed (will retry next start): {e}"),
+    // THE LATTICE MOVE: once the switch is thrown this device declares its Spirix bundle, signed by that bundle itself, as Photon does; with the switch off the signer declares whichever bundle the chain's word gives it, which the chain already holds.
+    let moving = signer.moving();
+    std::thread::spawn(move || {
+        let declared = match &moving {
+            Some(spirix) => fgtw::client::declare_device(&RdTransport::enroll(), spirix, &hp),
+            None => fgtw::client::declare_device(&RdTransport::enroll(), signer, &hp),
+        };
+        match declared {
+            Ok(()) => log::info!("fgtw: key bundle declared (or already on the chain)"),
+            Err(e) => log::warn!("fgtw: key-bundle declare failed (will retry next start): {e}"),
+        }
     });
 }
 
@@ -1570,6 +1714,33 @@ mod tests {
         let mut bad = full.clone();
         bad.iter_mut().find(|e| e.scheme == scheme::FALCON512).unwrap().sig[5] ^= 1;
         assert!(!pq::verify_eggs(&bad, &bundle, &digest, floor));
+    }
+
+    /// The lattice move, before its switch is thrown: the device signer answers a mask naming the Spirix scheme with its Spirix key and any other with the key it derives, the root service's handover carries both, and an epoch proof is signed with whichever bundle the fan-out header names.
+    #[test]
+    fn a_live_signer_signs_with_the_key_the_mask_names() {
+        let held = SigningBundle::derive(b"live-machine");
+        let spirix = held.on_spirix().expect("a derived bundle holds its successor's seed");
+        let live = DeviceSigner::of(held.clone());
+        let msg = [0x5Au8; 32];
+        for b in [held.public(), spirix.public()] {
+            assert!(pq::verify_eggs(&live.eggs(&msg, b.mask()), &b, &msg, b.mask()), "the egg comes from the key the mask names");
+        }
+        assert!(!pq::verify_eggs(&live.eggs(&msg, held.public().mask()), &spirix.public(), &msg, spirix.public().mask()), "a Falcon egg never passes for the Spirix key");
+
+        #[cfg(target_os = "linux")]
+        {
+            let (h, s) = live.to_sealable_bytes();
+            let handed = DeviceSigner { held: SigningBundle::from_sealable_bytes(&h).unwrap(), successor: Some(SigningBundle::from_sealable_bytes(&s).unwrap()) };
+            assert!(pq::verify_eggs(&handed.eggs(&msg, spirix.public().mask()), &spirix.public(), &msg, spirix.public().mask()), "a session server handed both bundles can follow the move");
+        }
+
+        let fleet_key = [0x77u8; 32];
+        for moved in [false, true] {
+            let header = pq::epoch_bundle_on(&fleet_key, moved).public();
+            let epoch = pq::epoch_bundle_named(&fleet_key, &header).expect("the fleet key derives the header's bundle");
+            assert!(pq::verify_eggs(&epoch.eggs(&msg, EPOCH_TIER), &header, &msg, EPOCH_TIER));
+        }
     }
 
     #[test]
