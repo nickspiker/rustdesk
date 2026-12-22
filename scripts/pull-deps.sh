@@ -3,7 +3,7 @@
 #
 # Photon's scripts/pull-deps.sh, carried here. A stale sibling is the "missing fgtw symbol" class: rustdesk compiles against a sibling that lacks what its new code calls (2026-11-25: the dialler hub constants landed in fgtw and rustdesk together), and the errors look like rustdesk's fault. Fast-forward everything together or nothing.
 #
-# The sibling set is the CLOSURE of the Cargo.toml `path = "..."` graph from this repo (fgtw, tohu, ihi, vsf, fluor, and whatever they reach), derived rather than hardcoded so it stays right when deps change. Paths that land inside this repo (libs/*) are this repo's own.
+# The sibling set is the CLOSURE of the Cargo.toml `path = "..."` graph from this repo (fgtw, tohu, ihi, vsf, fluor, and whatever they reach), derived rather than hardcoded so it stays right when deps change. Paths that land inside this repo (libs/*) are this repo's own. A sibling that is not checked out yet is cloned from https://github.com/nickspiker/<name> (override with RUSTDESK_SIBLINGS_BASE).
 #
 # Two things differ from Photon's:
 #   - Each repo fetches from ITS OWN upstream remote. This checkout tracks `fork` (nickspiker/rustdesk); `origin` and `upstream` are rustdesk/rustdesk, which must never be what we follow.
@@ -29,33 +29,37 @@ main() {
     echo "repo:     $REPO"
     echo "siblings: $ROOT"
 
-    # The closure: walk the Cargo.toml path deps transitively, keeping anything that resolves to a sibling of the root. Pure shell by rule (no python in build scripts).
-    closure() {
-        local todo="$NAME" seen="" cur dir rel abs name
-        while [ -n "$todo" ]; do
-            cur="${todo%% *}"
-            case "$todo" in *" "*) todo="${todo#* }" ;; *) todo="" ;; esac
-            case " $seen " in *" $cur "*) continue ;; esac
-            seen="$seen $cur"
-            dir="$ROOT/$cur"
-            [ -f "$dir/Cargo.toml" ] || continue
-            for rel in $(sed -n 's/.*path[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.toml"); do
-                abs="$(cd "$dir/$rel" 2>/dev/null && pwd)" || continue
-                case "$abs" in
-                    "$ROOT"/*) name="${abs#"$ROOT"/}"; name="${name%%/*}" ;;
-                    *) continue ;;
-                esac
-                case " $seen $todo " in *" $name "*) ;; *) todo="$todo $name" ;; esac
-            done
+    # The closure: walk the Cargo.toml path deps transitively from this repo, keeping every `../<name>` sibling. Pure shell by rule (no python in build scripts). Paths resolve lexically, not by cd, so a sibling that is not checked out yet is still found — and cloned, as photon's build.sh does: fgtw's lattice move made ../fn-dsa-spirix a new sibling (2026-12-21), and a machine without it could not build at all.
+    BASE="${RUSTDESK_SIBLINGS_BASE:-https://github.com/nickspiker}"
+    fail=0
+    todo="$NAME"
+    seen=""
+    while [ -n "$todo" ]; do
+        cur="${todo%% *}"
+        case "$todo" in *" "*) todo="${todo#* }" ;; *) todo="" ;; esac
+        case " $seen " in *" $cur "*) continue ;; esac
+        seen="$seen $cur"
+        [ -f "$ROOT/$cur/Cargo.toml" ] || continue
+        for rel in $(sed -n 's/.*path[[:space:]]*=[[:space:]]*"\.\.\/\([^"/]*\)[^"]*".*/\1/p' "$ROOT/$cur/Cargo.toml"); do
+            case " $seen $todo " in *" $rel "*) continue ;; esac
+            if [ ! -f "$ROOT/$rel/Cargo.toml" ]; then
+                if [ -e "$ROOT/$rel" ]; then
+                    printf '  %-12s FAIL   exists but holds no Cargo.toml — move it aside and run this again: %s\n' "$rel" "$ROOT/$rel"; fail=1; continue
+                fi
+                if git clone --quiet "$BASE/$rel" "$ROOT/$rel" 2>/dev/null; then
+                    printf '  %-12s CLONED from %s\n' "$rel" "$BASE/$rel"
+                else
+                    printf '  %-12s FAIL   missing, and could not clone %s\n' "$rel" "$BASE/$rel"; fail=1; continue
+                fi
+            fi
+            todo="$todo $rel"
         done
-        echo $(printf '%s\n' $seen | sort)
-    }
-    REPOS="$(closure)"
+    done
+    REPOS="$(echo $(printf '%s\n' $seen | sort))"
 
     echo "closure:  $REPOS"
     echo
 
-    fail=0
     dirty=""
     for r in $REPOS; do
         d="$ROOT/$r"
