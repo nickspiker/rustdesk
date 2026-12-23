@@ -6,7 +6,7 @@
 #   2. a live process keeps the OLD on-disk image mapped until it exits,
 #   3. a supervisor (macOS LaunchAgent / systemd user service) relaunches the OLD file.
 # So: build → STOP the app + its supervisor + wait for the table to clear → swap the run-location
-# binary → verify hash → relaunch. One command, on either machine.
+# binary → verify hash → (macOS) sign the bundle with the stable certificate → relaunch. One command, on either machine.
 #
 # First, on a machine that may be behind: scripts/pull-deps.sh (this repo, its siblings, the hbb_common pin).
 #
@@ -93,6 +93,37 @@ fi
 [ "$(sha "$DEST")" = "$BUILT_HASH" ] || { echo "✗ installed hash != build hash — copy didn't take"; exit 1; }
 echo "✓ run location matches build: $BUILT_HASH"
 
+# macOS: sign the WHOLE bundle with the one stable certificate, so the privacy grants stick.
+# The linker gives each build an ad-hoc signature — no certificate, only the binary's own hash — and macOS keys Screen Recording, Accessibility and Input Monitoring to that hash when there is no signer, so every rebuild was a new app and asked for all of them again (Nick, 2026-12-22). Photon hit the same on 2026-12-07.
+# Signed with a certificate, the designated requirement is `identifier "com.nickspiker.rustdesk" and certificate root = <cert>`: the same for every build. The certificate is the self-signed code-signing one Photon's Mac builds already use (photon-macos-codesign, CN=FGTW Photon) — the bundle id keeps RustDesk's grants apart from Photon's. It is looked for where Photon's scripts/lib/sign.sh looks.
+# rcodesign reads only a PKCS#8 key, and the key file is SEC1: given it as it is, rcodesign ignores it and signs AD-HOC with exit 0. So the key is converted into a private file that lives for this one call, and the signature is READ BACK — an ad-hoc result fails the install.
+# No hardened runtime: a dev build has no use for it, and its library validation could refuse the Sciter dylib, which this certificate did not sign as a team.
+sign_bundle() {
+    local app="$1" cert="" d key info
+    for d in /mnt/Harbor/Code/keys /mnt/Chiton/MEGA/Code/keys "$HOME/MEGA/code/keys" "$HOME/Code/keys"; do
+        [ -f "$d/photon-macos-codesign.crt" ] && [ -f "$d/photon-macos-codesign.key" ] && { cert="$d/photon-macos-codesign"; break; }
+    done
+    if [ -z "$cert" ]; then
+        echo "⚠ no photon-macos-codesign certificate found (looked in ~/Code/keys and the MEGA/Harbor key dirs) — the bundle stays AD-HOC and macOS will ask for every permission again"
+        return 0
+    fi
+    command -v rcodesign >/dev/null || { echo "✗ rcodesign is not installed (cargo install apple-codesign) — without it macOS asks for every permission again"; return 1; }
+    command -v openssl >/dev/null || { echo "✗ openssl is not installed (it converts the signing key for rcodesign)"; return 1; }
+    key=$(umask 077 && mktemp "${TMPDIR:-/tmp}/rustdesk-codesign.XXXXXX") || { echo "✗ no private file for the converted key"; return 1; }
+    trap 'rm -f "$key"; trap - RETURN' RETURN
+    openssl pkcs8 -topk8 -nocrypt -in "$cert.key" -out "$key" 2>/dev/null || { echo "✗ $cert.key would not convert to PKCS#8"; return 1; }
+    rcodesign sign --pem-file "$cert.crt" --pem-file "$key" --timestamp-url none "$app" >/dev/null 2>&1 || { echo "✗ rcodesign failed on $app"; return 1; }
+    info=$(rcodesign print-signature-info "$app/Contents/MacOS/rustdesk" 2>&1)
+    if echo "$info" | grep -q "ADHOC" || ! echo "$info" | grep -q "subject: CN=FGTW Photon" || ! echo "$info" | grep -q 'identifier "com.nickspiker.rustdesk"'; then
+        echo "✗ $app came out ad-hoc, or without the certificate or the bundle id — macOS would ask for every permission again"
+        return 1
+    fi
+    echo "✓ bundle signed: identifier com.nickspiker.rustdesk, certificate CN=FGTW Photon (not ad-hoc) — grants carry across rebuilds"
+}
+if [ "$OS" = "Darwin" ]; then
+    sign_bundle "$APP" || exit 1
+fi
+
 # The UI runtime is dlopen'd, not linked: a byte-perfect binary with no Sciter beside it
 # starts and then dies at the first window. Warn rather than fail — src/ui.rs also searches
 # system prefixes on Linux, so absence here is suspicious, not conclusive.
@@ -113,4 +144,8 @@ else
         DISPLAY="${DISPLAY:-:0}" nohup "$DEST" --service >/dev/null 2>&1 &
     fi
 fi
-echo "✓ done — you are running the fresh build ($BUILT_HASH). No stale copy."
+if [ "$OS" = "Darwin" ]; then
+    echo "✓ done — you are running the fresh build ($BUILT_HASH before signing). No stale copy."
+else
+    echo "✓ done — you are running the fresh build ($BUILT_HASH). No stale copy."
+fi
